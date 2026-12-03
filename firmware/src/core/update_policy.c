@@ -16,3 +16,10 @@ update_decision_t update_decide(const char *our_project, const char *our_version
 
     return UPDATE_INSTALL;
 }
+
+bool update_waits_for_rover(bool rover_seen, uint32_t seconds_since_rover, bool pinned)
+{
+    if (pinned || !rover_seen) return false;
+
+    return seconds_since_rover < UPDATE_ROVER_QUIET_S;
+}

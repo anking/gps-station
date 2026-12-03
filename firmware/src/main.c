@@ -115,7 +115,11 @@ static void base_task(void *arg)
         base.now_ms = now;
         if (count > 0) base_on_serial(&base, buffer, (size_t)count);
         base_tick(&base, now);
+        int rovers = direct_server_rover_count(&base.direct);
         xSemaphoreGive(base_lock);
+
+        // An update does not restart the board while a rover takes its corrections from here
+        ota_rover_count(rovers);
 
         check_reset_button(now);
 

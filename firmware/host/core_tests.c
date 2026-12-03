@@ -632,6 +632,16 @@ static void test_update_policy(void)
     CHECK(update_decide(us, "1.1.0", us, "1.2.0", "1.2.0", false) == UPDATE_REFUSE_FAILED_BEFORE);
     CHECK(update_decide(us, "1.1.0", us, "1.2.1", "1.2.0", false) == UPDATE_INSTALL);
     CHECK(update_decide(us, "1.1.0", us, "1.2.0", "1.2.0", true) == UPDATE_INSTALL);
+
+    // An install waits while a rover takes corrections from here, and for 2 minutes after the last one left
+    CHECK(!update_waits_for_rover(false, 0, false));
+    CHECK(update_waits_for_rover(true, 0, false));
+    CHECK(update_waits_for_rover(true, UPDATE_ROVER_QUIET_S - 1, false));
+    CHECK(!update_waits_for_rover(true, UPDATE_ROVER_QUIET_S, false));
+    CHECK(!update_waits_for_rover(true, 3600, false));
+
+    // Asked for by id, it installs with a rover connected
+    CHECK(!update_waits_for_rover(true, 0, true));
 }
 
 int main(void)

@@ -1029,7 +1029,8 @@ fetch('/api/settings').then(r => r.json()).then(s => {
   const form = $('settingsForm');
   for (const name of ['wifi_ssid', 'ntrip_host', 'ntrip_port', 'ntrip_mount', 'mqtt_host', 'mqtt_port', 'mqtt_user']) form[name].value = s[name];
   form.auto_update.checked = s.auto_update;
-  show('autoUpdate', s.auto_update ? 'Installs new releases from the monitoring service by itself.' : 'Automatic updates are off. It installs only when you check here.');
+  show('autoUpdate', (s.auto_update ? 'Installs new releases from the monitoring service by itself.' : 'Automatic updates are off. It installs only when you check here.')
+    + ' Never while a rover is connected, or for 2 minutes after: a restart would cut its corrections.');
 
   // Nothing is saved yet on a new device, so there is nothing to keep unchanged
   if (!s.wifi_ssid) form.wifi_password.placeholder = '';

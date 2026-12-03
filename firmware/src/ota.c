@@ -13,6 +13,7 @@
 #include "esp_ota_ops.h"
 #include "esp_random.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "net.h"
@@ -30,6 +31,8 @@
 #define BOOT_RETRY_MS 5000
 #define HTTP_TIMEOUT_MS 30000
 #define RESTART_DELAY_MS 3000
+// How often a restart that waits for a rover to leave looks again
+#define RESTART_WAIT_MS 5000
 #define TASK_STACK 8192
 #define TASK_PRIORITY 5
 
@@ -42,6 +45,14 @@ static TaskHandle_t task;
 static bool auto_updates;
 static volatile bool checking;
 static volatile int requested_id;
+
+// The rovers taking corrections straight from here: whether one ever has, and when one last did, in seconds since the
+// board started. Written by the task that serves them, read by this one.
+static volatile bool rover_seen;
+static volatile uint32_t rover_seen_s;
+// A new firmware is in place and the restart into it waits for the rovers; and someone asked for it now, by id
+static volatile bool restart_waiting;
+static volatile bool restart_now;
 
 static portMUX_TYPE status_lock = portMUX_INITIALIZER_UNLOCKED;
 static char status_text[80] = "Not checked yet";
@@ -75,6 +86,25 @@ void ota_status(char *out, size_t capacity)
     portEXIT_CRITICAL(&status_lock);
 
     snprintf(out, capacity, "%s", text);
+}
+
+static uint32_t uptime_s(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000000);
+}
+
+void ota_rover_count(int count)
+{
+    if (count <= 0) return;
+
+    rover_seen_s = uptime_s();
+    rover_seen = true;
+}
+
+// A restart drops the corrections of a rover that takes them from here, and a mower in a run stops for it
+static bool waits_for_rover(bool pinned)
+{
+    return update_waits_for_rover(rover_seen, uptime_s() - rover_seen_s, pinned);
 }
 
 static void build_url(char *out, size_t capacity, const char *version, int firmware_id)
@@ -168,6 +198,14 @@ static void check_and_install(int firmware_id)
         return;
     }
 
+    // There is something to install. Not while a rover is connected: the next check looks again. With automatic
+    // updates off there is no next check, so the words say what to do.
+    if (waits_for_rover(firmware_id > 0)) {
+        set_status(auto_updates ? "An update is waiting for the rover to disconnect"
+                                : "An update is there. Not installed: a rover is connected");
+        return;
+    }
+
     esp_http_client_config_t http = {
         .url = url,
         .timeout_ms = HTTP_TIMEOUT_MS,
@@ -230,6 +268,15 @@ static void check_and_install(int firmware_id)
         return;
     }
 
+    // A rover may have connected while this downloaded. The new firmware is in place and starts at the next restart,
+    // whenever that is, so the restart waits for the rover to leave, or for someone to ask for a release by id.
+    if (waits_for_rover(firmware_id > 0)) {
+        set_status("%s is installed: restarting once no rover is connected", incoming.version);
+        restart_now = false;
+        restart_waiting = true;
+        while (waits_for_rover(false) && !restart_now) vTaskDelay(pdMS_TO_TICKS(RESTART_WAIT_MS));
+    }
+
     set_status("Restarting into %s", incoming.version);
     vTaskDelay(pdMS_TO_TICKS(RESTART_DELAY_MS));
     esp_restart();
@@ -263,7 +310,16 @@ static void ota_task(void *arg)
 
 bool ota_request_check(int firmware_id)
 {
-    if (task == NULL || checking) return false;
+    if (task == NULL) return false;
+
+    // A new firmware is already in place and waits for a rover to leave. Asking for a release by id is asking for it
+    // now, rover or not, and what is in place is what starts.
+    if (restart_waiting) {
+        if (firmware_id > 0) restart_now = true;
+        return firmware_id > 0;
+    }
+
+    if (checking) return false;
 
     requested_id = firmware_id > 0 ? firmware_id : 0;
     xTaskNotifyGive(task);

@@ -99,6 +99,9 @@ The base reports to the [Rider monitoring service](https://rider.solvitcorp.com)
 
 **Automatic updates:** the board asks the service on start and every 10 minutes. If a newer release is active it installs it and restarts, which drops the corrections for under a minute. Untick the setting to install only when you press **Check for update**, or when someone asks from the service.
 
+- **Not while a rover is connected.** A restart would cut the corrections of a rover that takes them straight from the board, and a mower in the middle of a run stops for that. So while a rover is connected on port 2101, and for 2 minutes after the last one left, the board installs nothing and does not restart. The page and the service show **An update is waiting for the rover to disconnect**, and the next check, 10 minutes later, looks again. **Check for update** waits the same way.
+- **To install anyway:** ask for the release by name from the service (a device's panel, **Install**, with a release chosen), or upload the file on the page.
+- **What it cannot see:** a rover that takes its corrections through the backup caster. The board does not know who listens there.
 - It first checks that the image is this project's, and is for this chip.
 - The new version has to run for a minute with a network connection. If it keeps crashing before that, the board goes back to the previous version by itself, and does not install that version again unless someone asks for it by name.
 - Firmware comes over plain HTTP, like the tracker's, because an ESP32 cannot reliably hold TLS through a large download. The board checks the image is sound, but not who built it.

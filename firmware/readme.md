@@ -57,7 +57,7 @@ The page shows what it is doing, and in plain words what is wrong if anything is
   - where each satellite is in the sky and how strong its signal is. Satellites missing from one side of the sky mean something blocks the antenna there;
   - **Bands:** for each constellation, how many signals are heard on its first band and on its second, how strong they are, and whether the module is set to track each band. See [Two bands](#two-bands).
 - **Position:** survey or fixed. For a fixed position:
-  - a map to put the base on: tap where the antenna is, or drag the red pin. The blue dot is where the module says it is, and the page says how far apart the two are;
+  - a map to put the base on: tap where the antenna is, or drag the red pin. The blue dot is where the satellites put the antenna, and the page says how far apart the two are. Setting a position over 50 m from it asks first, see [Checking the base's own position](#checking-the-bases-own-position);
   - **Use the current position** copies where the module is now, to the full precision it reports, and **Use the current height** copies just its height;
   - the height can be given above sea level instead, and is turned into the height above the ellipsoid the module needs.
 - **Settings** and **Maintenance:** WiFi, the backup caster, monitoring, updates, installing a firmware file and restarting.
@@ -66,8 +66,22 @@ The page shows what it is doing, and in plain words what is wrong if anything is
 
 - **Survey** works out the position by averaging. It is quick to set up, but the default of 60 seconds and 3 m leaves the base up to metres off, and the result changes with every survey. Anything saved in rover coordinates, such as a mowing boundary, moves with it.
 - **Fixed** uses a position you give it. Use this for anything that must line up from day to day. Get the position from a long survey, or from a day of raw data sent to a free service such as [OPUS](https://geodesy.noaa.gov/OPUS/) or [CSRS-PPP](https://webapp.csrs-scrs.nrcan-rncan.gc.ca/geod/tools-outils/ppp.php), or pick it on the map. The antenna must not move afterwards.
-  - **On the map:** a point picked there is only as right as the imagery, often a metre or so out. The rovers' positions are then out by the same, but the same every day, which is what matters for anything saved in rover coordinates. Many metres from where the module says it is can make RTK fixed harder for rovers to reach, and the page warns from 5 m.
+  - **On the map:** a point picked there is only as right as the imagery, often a metre or so out. The rovers' positions are then out by the same, but the same every day, which is what matters for anything saved in rover coordinates. Many metres from where the satellites put the antenna can make RTK fixed harder for rovers to reach, and the page warns from 5 m.
   - **Heights** are above the ellipsoid, the smooth shape GPS measures from, not above sea level. The two differ by tens of metres depending on where you are: the module's own figure for here is on the page. A survey's height, shown as Height (ellipsoid) on the Overview, is already the right kind. A height from a map or a sign is above sea level: enter it in the sea level box. A height a few metres out moves the rovers' heights, not where they are on the ground.
+
+### Checking the base's own position
+
+A base at the wrong position still sends corrections, and nothing about them looks wrong, but they are for the wrong place: rovers stay at RTK float, or fix metres off. The real base ran for weeks with its fixed height 251 m too low before anyone noticed. So while the base is in base mode, at a fixed or a surveyed position, it checks that position against the satellites:
+
+- **By the module's own fix.** Alongside base mode, the module keeps a second, ordinary fix of its own (its secondary output, UBX-NAV2-PVT), which the firmware turns on and compares with the position in use. This is the plain comparison, good to a few metres.
+- **By the residuals,** where the module does not have that output. In base mode each satellite's measured range less the range the position predicts carries the position's error, and a fit across the sky gives it east, north and up. The size of what it finds is sure, though u-blox does not document which way round the residuals are.
+- **By the module's own warning,** "Base station position seems incorrect", which it gives when a fixed position is more than about 50 m out. It used to go to NMEA, which this base turns off, so nobody saw it. It now comes over UBX and is passed on at once, for 10 minutes after the last time it was said.
+
+The Overview shows what the check finds, such as "The fixed position looks about 250 m too low", or "right, to within a few meters". Once every estimate for a minute is over 30 m out, the page and the monitoring service show a warning, `BASE_POSITION_FAR`, with those words. It clears once every estimate for a minute is under 20 m. Corrections carry on meanwhile: the warning is for a person to act on, by setting the right position.
+
+**When a position is entered:** if the satellites put the antenna more than 50 m from a fixed position you are about to set, the page says by how much and which way, and asks before setting it. The blue dot on the map is where the satellites put the antenna, from the check while in base mode, so a wrong position in use does not show itself as right.
+
+**Surveys start afresh.** A survey averages the module's positions from the moment it starts, and straight after base mode at a wrong position, the module's solution is still on its way from there: one survey on the real base ended 167 m too low, and said it was good to 1.87 m. So before a survey the firmware restarts the module's navigation without its last position, waits until a 3D fix has held steady for 30 seconds (up to 3 minutes), and only then starts the survey. The page shows this as "Waiting for a steady fix before surveying". Once the survey is done and the base is in base mode at its result, that result is checked the same way.
 
 ### Two bands
 
@@ -132,6 +146,7 @@ The simulator cannot check real radio, UART timing or WiFi. Before relying on th
 6. Check that the base appears on the [monitoring service](https://rider.solvitcorp.com), on the map and with its version.
 7. Upload a build with a higher version, make it active, and press **Check for update** on the page. The board should install it, restart, and report the new version. Corrections should come back by themselves.
 8. Do the same with a build that crashes at start (add `abort();` to the top of `app_main`). The board should come back on the version before it, and report that it will not install that one again. **Keep USB access to the board for this test.**
+9. On the Overview, **Checked** should say the position looks right, by the module's own fix. If it says by the residuals instead, the module has no secondary output, and the direction the check gives is not yet proven on hardware.
 
 ## Development
 

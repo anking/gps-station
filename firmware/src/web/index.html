@@ -187,6 +187,8 @@ body.signed-out nav, body.signed-out #pill, body.signed-out main { display: none
         <div class="row"><span>Longitude</span><span class="mono" id="lon"></span></div>
         <div class="row"><span>Height (ellipsoid)</span><span class="mono" id="height"></span></div>
         <div class="row"><span>Mode</span><span id="mode"></span></div>
+        <div class="row" id="checkRow" hidden><span>Checked</span><span id="positionCheck"></span></div>
+        <div class="row" id="moduleRow" hidden><span>GPS module says</span><span id="moduleMessage"></span></div>
         <div class="buttons"><button type="button" id="copy">Copy coordinates</button><a class="button" href="#map">Show on map</a></div>
         <p class="note" id="copyNote"></p>
       </div>
@@ -364,6 +366,7 @@ const PAGES = ['overview', 'map', 'sky', 'position', 'settings', 'maintenance'];
 const PHASES = {
   finding_module: 'Looking for the GPS module',
   configuring: 'Configuring the GPS module',
+  settling: 'Waiting for a steady fix before surveying',
   surveying: 'Surveying its position',
   running: 'Running',
   retrying: 'GPS module problem, retrying',
@@ -379,11 +382,16 @@ const ERRORS = {
   RTCM_OUTPUT_STALLED: 'The GPS module is not producing corrections.',
   INVALID_FIXED_POSITION: 'That position was refused. The base carries on as it was.',
   SINGLE_BAND: 'Little or nothing is heard on the second band (L2), so rovers struggle to get an RTK fix. See Satellites, Bands.',
+  BASE_POSITION_FAR: s => {
+    const c = s.position_check || {};
+    const what = c.words ? `The satellites say ${c.words}.` : 'The GPS module says its fixed position seems incorrect, by more than about 50 m.';
+    return `${what} Rovers get corrections for the wrong place, so they stay in RTK float or end up meters off. Set the right position, see Position.`;
+  },
 };
-const SERIOUS = ['GPS_NOT_CONNECTED', 'GPS_NO_DATA', 'RTCM_OUTPUT_STALLED'];
+const SERIOUS = ['GPS_NOT_CONNECTED', 'GPS_NO_DATA', 'RTCM_OUTPUT_STALLED', 'BASE_POSITION_FAR'];
 
 // One word for the headline, with PHASES as the explanation under it
-const HEADLINE = { finding_module: 'Starting', configuring: 'Starting', surveying: 'Surveying', running: 'Stalled', retrying: 'GPS problem' };
+const HEADLINE = { finding_module: 'Starting', configuring: 'Starting', settling: 'Surveying', surveying: 'Surveying', running: 'Stalled', retrying: 'GPS problem' };
 
 // A base that has its position reports a time-only fix, which is what it should be doing
 const FIX = ['No fix', 'Dead reckoning', '2D fix', '3D fix', '3D fix', 'Base mode'];
@@ -402,6 +410,7 @@ const samples = [];
 const bytes = n => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(2)} MB`;
 const age = ms => ms < 0 ? 'never' : ms < 2000 ? 'just now' : ms < 60000 ? `${Math.round(ms / 1000)} s ago` : `${Math.round(ms / 60000)} min ago`;
 const meters = m => m >= 10 ? `${m.toFixed(1)} m` : m >= 1 ? `${m.toFixed(2)} m` : `${(m * 100).toFixed(1)} cm`;
+const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
 
 function duration(s) {
   const d = Math.floor(s / 86400), h = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60;
@@ -500,7 +509,8 @@ function render(s) {
   list.textContent = '';
   for (const flag of s.errors) {
     const item = document.createElement('li');
-    item.textContent = ERRORS[flag] || flag;
+    const text = ERRORS[flag];
+    item.textContent = typeof text === 'function' ? text(s) : text || flag;
     list.appendChild(item);
   }
   list.hidden = !s.errors.length;
@@ -509,6 +519,7 @@ function render(s) {
   show('producing', producing ? 'Sending' : HEADLINE[s.phase] || s.phase);
   show('producingHint', producing ? 'New corrections every second.'
     : s.phase === 'surveying' ? 'Working out its own position. Corrections start once that is done.'
+    : s.phase === 'settling' ? 'Restarted, and waiting for a steady fix, so the survey does not start from an old position.'
     : s.phase === 'running' ? 'The GPS module is not producing corrections.' : PHASES[s.phase] || '');
   const rovers = s.direct_rovers === 1 ? '1 rover connected' : s.direct_rovers ? `${s.direct_rovers} rovers connected` : 'No rover';
   $('direct').innerHTML = '';
@@ -545,6 +556,13 @@ function render(s) {
   const modeText = s.mode === 'fixed' ? `Fixed at ${s.fixed_position}` : `Survey, to ${s.survey_setting_m} m in at least ${s.survey_setting_s} s`;
   show('mode', s.mode === 'fixed' ? 'Fixed' : 'Survey');
   show('modeNow', modeText);
+  const c = s.position_check || { state: 'off' };
+  $('checkRow').hidden = c.state === 'off';
+  show('positionCheck', c.words ? capital(c.words) + (c.source === 'standalone' ? ", by the module's own fix" : ", by the satellites' residuals")
+    : c.state === 'no_residuals' ? 'Not possible: the module gives neither a fix of its own nor residuals' : 'Waiting for an estimate');
+  $('positionCheck').className = c.state === 'far' ? 'warn' : '';
+  $('moduleRow').hidden = !s.module_message;
+  show('moduleMessage', s.module_message || '');
   if (page === 'position') {
     showHeightHint();
     if (!$('heightSea').value && fixedForm.height.value) syncSea();
@@ -870,7 +888,54 @@ $('heightSea').addEventListener('input', () => {
   if (n !== null && sea !== null) fixedForm.height.value = (sea + n).toFixed(3);
 });
 
-// The map to put the base on: tap it, or drag the pin. The blue dot is where the module says it is.
+// Where the satellites put the antenna, or null. In base (time) mode the module only repeats the position it was given,
+// so its own check of that position is added to it; otherwise it is the module's own fix.
+function antennaEstimate() {
+  if (!state || !state.have_position) return null;
+  if (state.fix_type !== 5) return { lat: state.lat, lon: state.lon, height: state.height_m, accuracy: state.accuracy_m, by: "the module's current fix" };
+  const c = state.position_check;
+  if (!c || typeof c.east_m !== 'number' || c.age_ms > 120000) return null;
+  const rad = Math.PI / 180, r = 6371000;
+  return {
+    lat: state.lat + c.north_m / r / rad,
+    lon: state.lon + c.east_m / (r * Math.cos(state.lat * rad)) / rad,
+    height: state.height_m + c.up_m,
+    accuracy: c.source === 'standalone' ? 3 : 5,
+    by: c.source === 'standalone' ? "the module's own fix, kept alongside base mode" : 'the residuals of the satellites in use',
+  };
+}
+
+// The way the position check words it: where a position lies from the antenna, (east, north, up) being the antenna
+// from that position
+function offsetWords(east, north, up) {
+  const DIRECTIONS = ['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'];
+  const about = m => (m >= 100 ? 10 * Math.round(m / 10) : Math.round(m));
+  const horizontal = Math.hypot(east, north), vertical = Math.abs(up), largest = Math.max(horizontal, vertical);
+  const parts = [];
+  if (vertical >= 5 && vertical >= 0.25 * largest) parts.push(`${about(vertical)} m too ${up > 0 ? 'low' : 'high'}`);
+  if (horizontal >= 5 && horizontal >= 0.25 * largest) {
+    const bearing = (Math.atan2(-east, -north) / (Math.PI / 180) + 360) % 360;
+    parts.push(`${about(horizontal)} m ${DIRECTIONS[Math.floor((bearing + 22.5) / 45) % 8]} of the antenna`);
+  }
+  return parts.join(' and ');
+}
+
+// A question to ask before a position over 50 m from where the satellites put the antenna is set, or null
+function entryWarning() {
+  const lat = decimal(fixedForm.lat.value), lon = decimal(fixedForm.lon.value), height = decimal(fixedForm.height.value);
+  const at = antennaEstimate();
+  if (!at || at.accuracy > 20 || lat === null || lon === null || height === null) return null;
+  const rad = Math.PI / 180, r = 6371000;
+  const north = (at.lat - lat) * rad * r, east = (at.lon - lon) * rad * r * Math.cos(lat * rad), up = at.height - height;
+  const distance = Math.hypot(east, north, up);
+  if (distance <= 50) return null;
+  return `The satellites put the antenna ${Math.round(distance)} m from this position: it looks about ${offsetWords(east, north, up)}`
+    + ` (by ${at.by}).\n\nRovers would get corrections for the wrong place.`
+    + (Math.abs(up) >= Math.hypot(east, north) ? ' Check the height in particular: it is the one above the ellipsoid.' : '')
+    + '\n\nSet it anyway?';
+}
+
+// The map to put the base on: tap it, or drag the pin. The blue dot is where the satellites put the antenna.
 let pickMap = null, pin = null, moduleDot = null, moduleCircle = null, inUseDot = null, pickCentred = false;
 
 function openPickMap() {
@@ -923,15 +988,15 @@ function metresBetween(a, b) {
 }
 
 function showDistance() {
-  const lat = decimal(fixedForm.lat.value), lon = decimal(fixedForm.lon.value);
-  if (lat === null || lon === null || !state || !state.have_position) {
+  const lat = decimal(fixedForm.lat.value), lon = decimal(fixedForm.lon.value), at = antennaEstimate();
+  if (lat === null || lon === null || !at) {
     show('pickNote', 'Tap the map where the antenna is, or drag the red pin. Zoom right in: the satellite imagery itself can be a meter or so out.');
     return;
   }
-  const d = metresBetween([state.lat, state.lon], [lat, lon]);
+  const d = metresBetween([at.lat, at.lon], [lat, lon]);
   show('pickNote', d < 5
-    ? `The pin is ${meters(d)} from where the module says it is (the blue dot).`
-    : `The pin is ${meters(d)} from where the module says it is (the blue dot). Rovers then read their positions that far out as well, and many meters off can make RTK fixed harder for them to reach.`);
+    ? `The pin is ${meters(d)} from where the satellites put the antenna (the blue dot).`
+    : `The pin is ${meters(d)} from where the satellites put the antenna (the blue dot). Rovers then read their positions that far out as well, and many meters off can make RTK fixed harder for them to reach.`);
 }
 
 for (const name of ['lat', 'lon']) {
@@ -945,16 +1010,22 @@ for (const name of ['lat', 'lon']) {
 // The module's dot, the position in use, and on the first look, the view
 function refreshPickMap() {
   if (!pickMap || !state) return;
-  if (state.have_position) {
-    const point = [state.lat, state.lon], radius = Math.max(state.accuracy_m, 0.05);
+  // In base mode, not the position the module was given, which it only repeats, but where its check puts the antenna
+  const at = antennaEstimate();
+  if (at) {
+    const point = [at.lat, at.lon], radius = Math.max(at.accuracy, 0.05);
     if (!moduleDot) {
       moduleCircle = L.circle(point, { radius, color: '#2f7de1', weight: 1, fillOpacity: 0.12, interactive: false }).addTo(pickMap);
       moduleDot = L.circleMarker(point, { radius: 6, color: '#fff', weight: 2, fillColor: '#1f63d6', fillOpacity: 1 }).addTo(pickMap)
-        .bindTooltip('Where the module says it is');
+        .bindTooltip('Where the satellites put the antenna');
     } else {
       moduleDot.setLatLng(point);
       moduleCircle.setLatLng(point).setRadius(radius);
     }
+  } else if (moduleDot) {
+    moduleDot.remove();
+    moduleCircle.remove();
+    moduleDot = moduleCircle = null;
   }
   const inUse = fixedInUse();
   if (inUse && !inUseDot) {
@@ -991,6 +1062,9 @@ async function post(path, body, noteId) {
 for (const [form, mode] of [[$('surveyForm'), 'survey'], [$('fixedForm'), 'fixed']]) {
   form.addEventListener('submit', event => {
     event.preventDefault();
+    // A height 251 m out once went unnoticed for weeks
+    const warning = mode === 'fixed' ? entryWarning() : null;
+    if (warning && !confirm(warning)) return show('modeNote', 'Not set. The base carries on as it was.');
     const data = new FormData(form);
     data.set('mode', mode);
     post('/api/mode', new URLSearchParams(data).toString(), 'modeNote');

@@ -13,6 +13,7 @@
 #include "direct_server.h"
 #include "fixed_position.h"
 #include "gnss_stream.h"
+#include "position_check.h"
 
 typedef enum {
     BASE_MODE_SURVEY = 1,   // Same numbers as the receiver's own CFG-TMODE-MODE
@@ -51,6 +52,7 @@ typedef struct {
 #define BASE_ERROR_RTCM_STALLED (1u << 6)
 #define BASE_ERROR_INVALID_POSITION (1u << 7)
 #define BASE_ERROR_SINGLE_BAND (1u << 8)
+#define BASE_ERROR_POSITION_FAR (1u << 9)     // The satellites say the base's own position is well off, see position_check.h
 
 #define BASE_MAX_SATELLITES 64
 #define BASE_MAX_SIGNALS 160
@@ -61,6 +63,7 @@ typedef struct {
     uint8_t cno;            // Signal strength, dB-Hz
     int8_t elevation;       // Degrees, or -91 when not known
     int16_t azimuth;        // Degrees
+    int16_t residual_dm;    // Pseudorange residual, 0.1 m: in time mode, what tells how far off the base's position is
     bool used;              // In the position
 } base_satellite_t;
 
@@ -167,6 +170,40 @@ typedef struct {
     uint32_t bands_deadline_ms;
     uint32_t survey_mean_accuracy_tenth_mm;
     bool survey_valid;
+
+    // Whether the base's own position is right, while it is in time mode: from the module's standalone fix, or failing
+    // that from the residuals
+    position_check_t position_check;
+    bool standalone_refused;        // The module would not turn its standalone (secondary) output on
+    bool have_standalone;
+    uint32_t standalone_at_ms;
+    uint8_t standalone_fix_type;
+    bool standalone_fix_ok;
+    uint8_t standalone_satellites;
+    int32_t standalone_latitude_e7;
+    int32_t standalone_longitude_e7;
+    int32_t standalone_height_mm;
+    uint32_t standalone_h_acc_mm;
+    uint32_t standalone_v_acc_mm;
+    position_offset_t last_fit;     // From the residuals, kept to show alongside, so the two can be compared
+    bool last_fit_ok;
+
+    // The module's own warnings and errors (UBX-INF), such as "Base station position seems incorrect"
+    char module_message[64];
+    uint32_t module_message_at_ms;
+    bool have_module_message;
+    uint32_t module_far_at_ms;      // When it last said the position seems incorrect
+    bool module_says_far;
+
+    // A survey starts from a fresh solution: the module's navigation is restarted, once for each survey asked for, and
+    // the survey waits until a 3D fix has held steady for settle_hold_ms, or SETTLE_TIMEOUT_MS has passed
+    uint32_t settle_hold_ms;
+    bool survey_restart_sent;
+    uint32_t restart_sent_ms;
+    bool settling;
+    uint32_t settled_since_ms;
+    int32_t settle_low_mm;
+    int32_t settle_high_mm;
     bool rtcm_seen;
     uint32_t last_rtcm_ms;
     uint32_t last_sent_ms;

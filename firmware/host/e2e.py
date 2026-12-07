@@ -11,14 +11,22 @@ import os
 import socket
 import subprocess
 import sys
+import math
 import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from f9p_sim import (  # noqa: E402
-    CLS_CFG, LEGACY_CFG, RTCM_RATE_KEYS, SECOND_BAND_KEYS, UART1_BAUDRATE, UART1OUTPROT_NMEA, UART1OUTPROT_RTCM3X,
-    UART1OUTPROT_UBX, F9pSim, crc24q,
+    CLS_CFG, LEGACY_CFG, RTCM_RATE_KEYS, SECOND_BAND_KEYS, TMODE_MODE, UART1_BAUDRATE, UART1OUTPROT_NMEA,
+    UART1OUTPROT_RTCM3X, UART1OUTPROT_UBX, F9pSim, crc24q,
 )
+
+# A survey waits for a fix to hold steady this long, here, rather than the firmware's 30 seconds
+SETTLE_MS = "1500"
+
+# The real base's antenna, and the height its fixed position had for weeks: 251 m too low
+ANTENNA = (40.60288940, -80.07347971, 285.474)
+WRONG_HEIGHT = "34.4"
 
 HOST = None
 RESULTS = {}
@@ -160,7 +168,8 @@ class Base:
         self.errors = []
         self.signals = {}
         self.process = subprocess.Popen(
-            [HOST, "--serial", sim.path, "--host", "127.0.0.1", "--port", str(caster.port), "--mount", "TEST", "--password", "secret", *args],
+            [HOST, "--serial", sim.path, "--host", "127.0.0.1", "--port", str(caster.port), "--mount", "TEST", "--password", "secret",
+             "--settle-ms", SETTLE_MS, *args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
         threading.Thread(target=self._read_status, daemon=True).start()
         threading.Thread(target=self._read_errors, daemon=True).start()
@@ -286,7 +295,7 @@ def switch_to_fixed_while_running():
         wait_for(lambda: len(caster.received) > before + 200, 10, "corrections in fixed mode")
 
         base.send("SURVEY 2000 1")
-        wait_for(lambda: sim.mode == 1, 5, "back to survey")
+        wait_for(lambda: sim.mode == 1, 15, "back to survey, from a settled fix")
         check(sim.survey_settings == (1, 20000), f"new survey settings {sim.survey_settings}")
         wait_for(lambda: len(caster.requests) == 3, 15, "reconnect after the survey")
     finally:
@@ -454,7 +463,7 @@ def rover_gets_whole_frames_alongside_the_caster():
 def rover_is_served_with_no_caster_set_up():
     caster, sim, port = Caster(), F9pSim(survey_seconds=1), free_port()
     process = subprocess.Popen([HOST, "--serial", sim.path, "--host", "127.0.0.1", "--port", str(caster.port), "--mount", "", "--password", "",
-                                "--survey", "3000:1", "--direct-port", str(port)],
+                                "--survey", "3000:1", "--direct-port", str(port), "--settle-ms", SETTLE_MS],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     rover = Rover(port)
     try:
@@ -601,7 +610,129 @@ def an_antenna_for_l1_only_still_warns():
         base.stop(), sim.close(), caster.close()
 
 
+def check_of(base):
+    return base.status.get("position_check", {})
+
+
+def warns_when_the_fixed_position_is_far():
+    caster, sim = Caster(), F9pSim(latitude=ANTENNA[0], longitude=ANTENNA[1], height_m=ANTENNA[2])
+    base = Base(sim, caster, "--fixed", f"{ANTENNA[0]:.8f}:{ANTENNA[1]:.8f}:{WRONG_HEIGHT}")
+    try:
+        wait_for(lambda: check_of(base).get("state") == "ok", 15, "an estimate from the standalone fix")
+        first_estimate = time.monotonic()
+        c = check_of(base)
+        check(c["source"] == "standalone" and c["satellites"] == 21, f"source {c}")
+        check(abs(c["up_m"] - 251.07) < 0.2 and abs(c["east_m"]) < 0.2 and abs(c["north_m"]) < 0.2, f"estimate {c}")
+        check(c["words"] == "the fixed position looks about 250 m too low", f"words {c}")
+        # The residuals say the same, alongside
+        wait_for(lambda: "fit" in check_of(base), 10, "the residuals' answer alongside")
+        east, north, up = check_of(base)["fit"]
+        check(abs(up - 251.07) < 2 and abs(east) < 1.5 and abs(north) < 1.5, f"fit {check_of(base)}")
+        check("BASE_POSITION_FAR" not in base.status["errors"], "not before it has lasted a minute")
+        wait_for(lambda: len(caster.received) > 0, 10, "corrections carrying on meanwhile")
+
+        wait_for(lambda: "BASE_POSITION_FAR" in base.status.get("errors", []), 80, "the warning")
+        check(time.monotonic() - first_estimate > 50, "raised only once it has lasted")
+        check(check_of(base)["state"] == "far", f"check {check_of(base)}")
+
+        # The right height: the warning goes with the old position, and the new one is checked afresh
+        base.send(f"FIXED {ANTENNA[0]:.8f} {ANTENNA[1]:.8f} {ANTENNA[2]}")
+        wait_for(lambda: "BASE_POSITION_FAR" not in base.status.get("errors", []), 5, "the warning gone")
+        wait_for(lambda: check_of(base).get("state") == "ok" and abs(check_of(base)["up_m"]) < 2, 20, "the new position checked")
+        check(check_of(base)["words"] == "the fixed position looks right, to within a few meters", f"words {check_of(base)}")
+    finally:
+        base.stop(), sim.close(), caster.close()
+
+
+def estimates_a_small_offset_without_warning():
+    # As the survey of 2026-12-06 that ended 13 m south-west of the antenna, on a module without the standalone output,
+    # so the residuals are all there is
+    latitude, longitude, height = ANTENNA
+    given_latitude = latitude - 9.19 / 111320.0
+    given_longitude = longitude - 9.19 / (111320.0 * math.cos(math.radians(given_latitude)))
+    caster, sim = Caster(), F9pSim(latitude=latitude, longitude=longitude, height_m=height, standalone=False)
+    base = Base(sim, caster, "--fixed", f"{given_latitude:.9f}:{given_longitude:.9f}:{height}")
+    try:
+        wait_for(lambda: check_of(base).get("state") == "ok" and check_of(base).get("satellites", 0) > 0, 15, "an estimate")
+        time.sleep(6)  # A second satellite list, averaged in
+        c = check_of(base)
+        check(c["source"] == "residuals" and "fit" not in c, f"source {c}")
+        check(abs(c["east_m"] - 9.19) < 1.5 and abs(c["north_m"] - 9.19) < 1.5 and abs(c["up_m"]) < 2, f"estimate {c}")
+        check(c["words"] == "the fixed position looks about 13 m south-west of the antenna", f"words {c}")
+        check(c["satellites"] == 21, f"the satellites the module uses {c}")
+        check("BASE_POSITION_FAR" not in base.status["errors"], f"errors {base.status['errors']}")
+        # The refused setting changed nothing else, and the standalone fix is not asked for
+        check(base.status["phase"] == "running" and len(caster.received) > 0, f"running {base.status}")
+        check(not any(c[0] == 0x29 for c in sim.commands), "no NAV2 polls to a module without it")
+    finally:
+        base.stop(), sim.close(), caster.close()
+
+
+def a_survey_that_ended_off_is_found_out():
+    # As on 2026-12-06: a survey that ends 13 m south-west of the antenna and 167 m below it, sure of itself all the same
+    caster, sim = Caster(), F9pSim(survey_seconds=1, latitude=ANTENNA[0], longitude=ANTENNA[1], height_m=ANTENNA[2],
+                                   survey_error=(-9.19, -9.19, -167.0))
+    base = Base(sim, caster, "--survey", "2000:1")
+    try:
+        wait_for(lambda: check_of(base).get("state") == "ok", 25, "the survey's result checked")
+        c = check_of(base)
+        check(c["source"] == "standalone", f"source {c}")
+        check(abs(c["east_m"] - 9.19) < 0.2 and abs(c["north_m"] - 9.19) < 0.2 and abs(c["up_m"] - 167) < 0.2, f"estimate {c}")
+        check(c["words"] == "the surveyed position looks about 170 m too low", f"words {c}")
+        wait_for(lambda: "BASE_POSITION_FAR" in base.status.get("errors", []), 80, "the warning")
+        check(check_of(base)["state"] == "far", f"check {check_of(base)}")
+    finally:
+        base.stop(), sim.close(), caster.close()
+
+
+def passes_on_the_modules_own_warning():
+    # A module with neither the standalone output nor residuals: its own warning is all there is, and is enough
+    caster, sim = Caster(), F9pSim(latitude=ANTENNA[0], longitude=ANTENNA[1], height_m=ANTENNA[2], standalone=False,
+                                   residuals=False, own_check=True)
+    base = Base(sim, caster, "--fixed", f"{ANTENNA[0]:.8f}:{ANTENNA[1]:.8f}:{WRONG_HEIGHT}")
+    try:
+        wait_for(lambda: "BASE_POSITION_FAR" in base.status.get("errors", []), 20, "the module's warning passed on")
+        check(base.status.get("module_message") == "Base station position seems incorrect", f"message {base.status}")
+        wait_for(lambda: check_of(base).get("state") == "no_residuals", 10, "the residuals found missing")
+        wait_for(lambda: len(caster.received) > 0, 10, "corrections carrying on")
+    finally:
+        base.stop(), sim.close(), caster.close()
+
+
+def a_survey_starts_from_a_restart_and_a_steady_fix():
+    caster, sim = Caster(), F9pSim(survey_seconds=1, latitude=ANTENNA[0], longitude=ANTENNA[1], height_m=ANTENNA[2])
+    base = Base(sim, caster, "--fixed", f"{ANTENNA[0]:.8f}:{ANTENNA[1]:.8f}:{WRONG_HEIGHT}")
+    try:
+        wait_for(lambda: len(caster.received) > 0, 10, "corrections at the fixed position")
+        check(not any(e[0] == "restart" for e in sim.events), "a fixed position needs no restart")
+
+        base.send("SURVEY 2000 1")
+        wait_for(lambda: base.status.get("phase") == "settling", 5, "settling before the survey")
+        wait_for(lambda: sim.mode == 1, 15, "the survey started")
+        # The mode off, then the GNSS restarted without its last position, then the survey: never straight from fixed
+        modes = [(i, e[1][TMODE_MODE]) for i, e in enumerate(sim.events) if e[0] == "valset" and TMODE_MODE in e[1]]
+        restarts = [(i, e[1], e[2]) for i, e in enumerate(sim.events) if e[0] == "restart"]
+        check(len(restarts) == 1 and restarts[0][1:] == (0x0010, 0x02), f"restarts {restarts}")
+        survey_at = [i for i, mode in modes if mode == 1][-1]
+        off_at = [i for i, mode in modes if mode == 0][-1]
+        check(off_at < restarts[0][0] < survey_at, f"order: modes {modes}, restarts {restarts}")
+        check(sim.config[TMODE_MODE] == 1 and sim.survey_settings == (1, 20000), f"survey {sim.survey_settings}")
+
+        # Then corrections again, from the surveyed position, which is checked the same way and found right
+        wait_for(lambda: len(caster.requests) == 2, 15, "reconnect after the survey")
+        wait_for(lambda: check_of(base).get("state") == "ok", 15, "the survey's result checked")
+        check(check_of(base)["words"] == "the surveyed position looks right, to within a few meters", f"words {check_of(base)}")
+        check(len(restarts) == len([e for e in sim.events if e[0] == "restart"]), "one restart for one survey")
+    finally:
+        base.stop(), sim.close(), caster.close()
+
+
 SCENARIOS = [
+    warns_when_the_fixed_position_is_far,
+    estimates_a_small_offset_without_warning,
+    a_survey_that_ended_off_is_found_out,
+    passes_on_the_modules_own_warning,
+    a_survey_starts_from_a_restart_and_a_steady_fix,
     turns_the_second_band_on,
     second_band_on_until_power_off_when_the_module_will_not_save_it,
     an_antenna_for_l1_only_still_warns,

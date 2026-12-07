@@ -5,12 +5,18 @@
 #include <stdint.h>
 
 #define UBX_CLASS_NAV 0x01
+#define UBX_CLASS_INF 0x04
 #define UBX_CLASS_ACK 0x05
 #define UBX_CLASS_CFG 0x06
+#define UBX_CLASS_NAV2 0x29     // The secondary, standalone output, with the same messages as NAV
 
 #define UBX_ACK_NAK 0x00
 #define UBX_ACK_ACK 0x01
 
+#define UBX_INF_ERROR 0x00
+#define UBX_INF_WARNING 0x01
+
+#define UBX_CFG_RST 0x04
 #define UBX_CFG_VALSET 0x8A
 #define UBX_CFG_VALGET 0x8B
 

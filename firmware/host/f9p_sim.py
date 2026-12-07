@@ -7,8 +7,13 @@ matter: it is set up with UBX-CFG-VALSET and refuses the old CFG messages, surve
 output follows the CFG-MSGOUT settings, and it can go silent or send damaged frames on request. Everything it sees
 is kept for tests to assert on.
 
-Linux only (uses pty). It is not a GNSS simulator: positions are constants.
+Linux only (uses pty). It is not a GNSS simulator: the antenna stays where it is put. In time mode the module reports
+the position it was given, and each satellite's pseudorange residual is what the antenna being somewhere else leaves,
+so a wrong position can be told from them as on the real module. Its secondary output (UBX-NAV2-PVT), once turned on,
+is a standalone fix where the antenna really is, and it can warn as the real module does that a fixed position seems
+incorrect.
 """
+import math
 import os
 import pty
 import struct
@@ -17,11 +22,14 @@ import time
 import tty
 
 SYNC = b"\xb5\x62"
-CLS_NAV, CLS_ACK, CLS_CFG = 0x01, 0x05, 0x06
+CLS_NAV, CLS_INF, CLS_ACK, CLS_CFG, CLS_NAV2 = 0x01, 0x04, 0x05, 0x06, 0x29
+ID_INF_WARNING = 0x01
 ID_CFG_VALSET, ID_CFG_VALGET = 0x8A, 0x8B
 # The old way of setting up a module, which u-blox no longer documents: CFG-PRT, CFG-MSG, CFG-RATE, CFG-TMODE3
 LEGACY_CFG = (0x00, 0x01, 0x08, 0x71)
 ID_NAV_PVT, ID_NAV_HPPOSLLH, ID_NAV_SVIN, ID_NAV_SAT, ID_NAV_SIG = 0x07, 0x14, 0x3B, 0x35, 0x43
+ID_CFG_RST = 0x04
+RESTART_S = 1.0  # No fix for this long after a restart of the GNSS part
 
 # CFG-SIGNAL keys for each constellation: the constellation, its first band and its second band, and the u-blox
 # signal numbers of those two bands
@@ -45,6 +53,10 @@ TMODE_SVIN_MIN_DUR, TMODE_SVIN_ACC_LIMIT = 0x40030010, 0x40030011
 # The RTCM messages a base sends, by the key of their output rate on UART1
 RTCM_RATE_KEYS = {1005: 0x209102BE, 1074: 0x2091035F, 1084: 0x20910364, 1094: 0x20910369, 1124: 0x2091036E, 1230: 0x20910304}
 SIGNED = {TMODE_LAT, TMODE_LON, TMODE_HEIGHT, TMODE_LAT_HP, TMODE_LON_HP, TMODE_HEIGHT_HP}
+INFMSG_UBX_UART1 = 0x20920002  # Bit 0 errors, bit 1 warnings, as UBX-INF on UART1
+NAV2_OUT_ENABLED = 0x10170001
+OWN_CHECK_M = 50.0  # A fixed position further than this from where the antenna is, and the module says so
+USED_SATELLITES = 21  # Of the 32 in the satellite list
 
 # The factory settings, as a chip erase or a new module leaves them
 DEFAULTS = {
@@ -56,6 +68,7 @@ DEFAULTS = {
     TMODE_LAT_HP: 0, TMODE_LON_HP: 0, TMODE_HEIGHT_HP: 0, TMODE_SVIN_MIN_DUR: 0, TMODE_SVIN_ACC_LIMIT: 0,
     **{key: 0 for key in RTCM_RATE_KEYS.values()},
     **{key: 1 for keys, _ in SIGNAL_KEYS.values() for key in keys},
+    INFMSG_UBX_UART1: 0, NAV2_OUT_ENABLED: 0,
 }
 LAYER_RAM, LAYER_FLASH = 0x01, 0x04
 
@@ -102,13 +115,20 @@ def rtcm_frame(message_type, length=60):
 
 class F9pSim:
     def __init__(self, survey_seconds=3.0, latitude=40.1234567, longitude=-80.1234567, height_m=300.0, second_band=True,
-                 antenna_second_band=True):
-        """second_band: whether the module's saved settings track the second band. antenna_second_band: whether the
-        antenna passes it, so whether anything is heard on it when it is tracked."""
+                 antenna_second_band=True, survey_error=(0.0, 0.0, 0.0), standalone=True, residuals=True, own_check=False):
+        """latitude, longitude, height_m: where the antenna really is, height above the ellipsoid. second_band: whether
+        the module's saved settings track the second band. antenna_second_band: whether the antenna passes it, so
+        whether anything is heard on it when it is tracked. survey_error: east, north and up in metres from the antenna
+        to where a survey ends, as one that started from a wrong solution did. standalone: whether the module knows the
+        secondary output. residuals: whether it fills them in, in time mode. own_check: whether it warns of a fixed
+        position over OWN_CHECK_M out."""
         self.survey_seconds = survey_seconds
         self.latitude = latitude
         self.longitude = longitude
         self.height_m = height_m
+        self.survey_error = survey_error
+        self.residuals = residuals
+        self.own_check = own_check
 
         self.master, self.slave = pty.openpty()
         tty.setraw(self.master)
@@ -125,10 +145,16 @@ class F9pSim:
         self.saved = dict(DEFAULTS)
         for key in SECOND_BAND_KEYS:
             self.saved[key] = 1 if second_band else 0
+        if not standalone:
+            # An older firmware without the setting, which refuses any VALSET that has it
+            del self.saved[NAV2_OUT_ENABLED]
         self.config = dict(self.saved)
         self.antenna_second_band = antenna_second_band
         self.refuse_flash = False
         self.valsets = []  # (layers, {key: value}) for each CFG-VALSET received
+        # Each CFG-VALSET and CFG-RST in order, as ("valset", {key: value}) or ("restart", navBbrMask, resetMode)
+        self.events = []
+        self.restarted_at = None
 
         self.rtcm_sent_frames = []
         self.commands = []
@@ -215,6 +241,9 @@ class F9pSim:
                        ID_NAV_SAT: self._nav_sat, ID_NAV_SIG: self._nav_sig}.get(msg_id)
             if handler:
                 self._write(ubx_frame(CLS_NAV, msg_id, handler()))
+        elif cls == CLS_NAV2 and msg_id == ID_NAV_PVT and self.config.get(NAV2_OUT_ENABLED):
+            # Turned off, the secondary output is not answered at all
+            self._write(ubx_frame(CLS_NAV2, msg_id, self._nav2_pvt()))
 
     def _refuse(self, msg_id):
         self._write(ubx_frame(CLS_ACK, 0x00, bytes([CLS_CFG, msg_id])))
@@ -239,6 +268,7 @@ class F9pSim:
                 changes[key] = unpack_value(key, payload[at + 4:])
                 at += 4 + value_size(key)
             self.valsets.append((layers, changes))
+            self.events.append(("valset", changes))
             if self.refuse_flash and layers & LAYER_FLASH:
                 return self._refuse(msg_id)
             if layers & LAYER_RAM:
@@ -247,34 +277,93 @@ class F9pSim:
                     self.survey_started = time.monotonic() if changes[TMODE_MODE] == 1 else None
             if layers & LAYER_FLASH:
                 self.saved.update(changes)
+        elif msg_id == ID_CFG_RST and len(payload) == 4:
+            # Never acknowledged. A restart of the GNSS part alone keeps the port and the settings in RAM.
+            nav_bbr_mask, reset_mode = struct.unpack_from("<HB", payload, 0)
+            self.events.append(("restart", nav_bbr_mask, reset_mode))
+            self.restarted_at = time.monotonic()
+            return
         else:
             # Includes the old messages, CFG-PRT, CFG-MSG, CFG-RATE and CFG-TMODE3, as if the module had dropped them
             return self._refuse(msg_id)
         self._write(ubx_frame(CLS_ACK, 0x01, bytes([CLS_CFG, msg_id])))
 
+    @property
+    def time_mode(self):
+        """Fixed, or surveyed: the module takes its position as given and solves only for time."""
+        return self.mode == 2 or (self.mode == 1 and self._survey_elapsed() >= self.survey_seconds)
+
+    @property
+    def restarting(self):
+        return self.restarted_at is not None and time.monotonic() - self.restarted_at < RESTART_S
+
+    def _given_position(self):
+        """The position the module works from: the one it was given when fixed, where the survey ended once it has,
+        else where the antenna is."""
+        if self.mode == 2:
+            c = self.config
+            return (c[TMODE_LAT] * 1e-7 + c[TMODE_LAT_HP] * 1e-9, c[TMODE_LON] * 1e-7 + c[TMODE_LON_HP] * 1e-9,
+                    c[TMODE_HEIGHT] * 0.01 + c[TMODE_HEIGHT_HP] * 1e-4)
+        if self.mode == 1 and self.time_mode:
+            east, north, up = self.survey_error
+            return (self.latitude + north / 111320.0,
+                    self.longitude + east / (111320.0 * math.cos(math.radians(self.latitude))), self.height_m + up)
+        return self.latitude, self.longitude, self.height_m
+
+    def offset_from_given(self):
+        """Where the antenna is from the position given, east, north and up in metres."""
+        latitude, longitude, height = self._given_position()
+        north = (self.latitude - latitude) * 111320.0
+        east = (self.longitude - longitude) * 111320.0 * math.cos(math.radians(latitude))
+        return east, north, self.height_m - height
+
     def _nav_pvt(self):
         message = bytearray(92)
-        message[20] = 3  # 3D fix
+        message[20] = 0 if self.restarting else 5 if self.time_mode else 3  # no fix, time only, 3D
+        message[21] = 0 if self.restarting else 0x01  # gnssFixOK
         message[23] = 24  # satellites
-        struct.pack_into("<ii", message, 24, int(self.longitude * 1e7), int(self.latitude * 1e7))
-        struct.pack_into("<ii", message, 32, int(self.height_m * 1000), int((self.height_m - 34) * 1000))
+        latitude, longitude, height = self._given_position()
+        struct.pack_into("<ii", message, 24, round(longitude * 1e7), round(latitude * 1e7))
+        struct.pack_into("<ii", message, 32, round(height * 1000), round((height - 34) * 1000))
+        struct.pack_into("<II", message, 40, 1500, 2500)  # hAcc, vAcc in mm
+        return bytes(message)
+
+    def _nav2_pvt(self):
+        """The standalone fix, of where the antenna really is, whatever the mode"""
+        message = bytearray(92)
+        message[20] = 0 if self.restarting else 3
+        message[21] = 0 if self.restarting else 0x01
+        message[23] = USED_SATELLITES
+        struct.pack_into("<ii", message, 24, round(self.longitude * 1e7), round(self.latitude * 1e7))
+        struct.pack_into("<ii", message, 32, round(self.height_m * 1000), round((self.height_m - 34) * 1000))
+        struct.pack_into("<II", message, 40, 1500, 2500)
         return bytes(message)
 
     def _nav_hpposllh(self):
         message = bytearray(36)
-        struct.pack_into("<ii", message, 8, int(self.longitude * 1e7), int(self.latitude * 1e7))
-        struct.pack_into("<ii", message, 16, int(self.height_m * 1000), int((self.height_m - 34) * 1000))
+        latitude, longitude, height = self._given_position()
+        struct.pack_into("<ii", message, 8, round(longitude * 1e7), round(latitude * 1e7))
+        struct.pack_into("<ii", message, 16, round(height * 1000), round((height - 34) * 1000))
         struct.pack_into("<I", message, 28, 14000)  # 1.4 m in 0.1 mm
         return bytes(message)
 
     def _nav_sat(self):
-        """32 satellites over four constellations: more than the old 256-byte limit on a message."""
+        """32 satellites over four constellations: more than the old 256-byte limit on a message. Their residuals
+        are what the antenna's offset from the position given leaves, -u.d, plus up to half a metre of noise."""
         count = 32
+        east, north, up = self.offset_from_given() if self.time_mode else (0.0, 0.0, 0.0)
+        filled = self.residuals or not self.time_mode
         message = bytearray(8 + 12 * count)
         message[4], message[5] = 1, count
         for i in range(count):
             gnss = (0, 2, 3, 6)[i % 4]
-            struct.pack_into("<BBBbhhI", message, 8 + 12 * i, gnss, i + 1, 30 + i % 20, 10 + (i * 7) % 80, (i * 37) % 360, 0,
+            elevation, azimuth = 10 + (i * 7) % 80, (i * 37) % 360
+            e, a = math.radians(elevation), math.radians(azimuth)
+            residual = -(math.cos(e) * math.sin(a) * east + math.cos(e) * math.cos(a) * north + math.sin(e) * up)
+            residual += 0.5 * math.sin(i * 1.7 + time.monotonic())
+            # prRes is 16 bits of 0.1 m, so a position kilometres off fills it
+            residual_dm = max(-32768, min(32767, round(residual * 10))) if filled else 0
+            struct.pack_into("<BBBbhhI", message, 8 + 12 * i, gnss, i + 1, 30 + i % 20, elevation, azimuth, residual_dm,
                              0x08 if i % 3 else 0)
         return bytes(message)
 
@@ -316,6 +405,9 @@ class F9pSim:
         while self.running:
             time.sleep(self.rate_ms / 1000.0)
             epoch += 1
+            if self.own_check and self.mode == 2 and self.config[INFMSG_UBX_UART1] & 0x02 and epoch % 5 == 0:
+                if math.dist((0, 0, 0), self.offset_from_given()) > OWN_CHECK_M:
+                    self._write(ubx_frame(CLS_INF, ID_INF_WARNING, b"Base station position seems incorrect"))
             ready = self.mode == 2 or (self.mode == 1 and self._survey_elapsed() >= self.survey_seconds)
             if not ready:
                 continue

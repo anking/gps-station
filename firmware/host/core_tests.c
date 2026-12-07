@@ -1,6 +1,7 @@
 // Tests of the portable firmware core, run on a PC with: make -C firmware/host test
 #include <assert.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -11,6 +12,7 @@
 #include "../src/core/direct_server.h"
 #include "../src/core/fixed_position.h"
 #include "../src/core/gnss_stream.h"
+#include "../src/core/position_check.h"
 #include "../src/core/update_policy.h"
 
 static int failures = 0;
@@ -538,7 +540,7 @@ static void test_configuration_messages(void)
         if (strstr(json, "\"phase\":\"running\"") != NULL) break;
     }
     CHECK(strstr(json, "\"phase\":\"running\"") != NULL);
-    CHECK(sent_count == 1 + 5 + 1);
+    CHECK(sent_count == 1 + 7 + 1);
 
     for (int i = 1; i < sent_count; i++) {
         CHECK(sent[i][2] == UBX_CLASS_CFG && sent[i][3] == UBX_CFG_VALSET);
@@ -557,23 +559,80 @@ static void test_configuration_messages(void)
     CHECK(valset_value(sent[2], sent_length[2], 0x30210002) == 1);
     CHECK(valset_value(sent[2], sent_length[2], 0x20210003) == 1);
 
+    // The module's errors and warnings as UBX-INF, and its standalone fix alongside time mode
+    CHECK(valset_value(sent[3], sent_length[3], 0x20920002) == 0x03);
+    CHECK(valset_value(sent[4], sent_length[4], 0x10170001) == 1);
+
     // Every correction message off, then the mode off, then fixed at the position, to the last digit
-    CHECK(valset_value(sent[3], sent_length[3], 0x2091035F) == 0);
-    CHECK(valset_value(sent[3], sent_length[3], 0x20910304) == 0);
-    CHECK(valset_value(sent[4], sent_length[4], 0x20030001) == 0);
-    CHECK(valset_value(sent[5], sent_length[5], 0x20030001) == 2);
-    CHECK(valset_value(sent[5], sent_length[5], 0x20030002) == 1);
-    CHECK(valset_value(sent[5], sent_length[5], 0x40030009) == 406028098);
-    CHECK(valset_value(sent[5], sent_length[5], 0x4003000A) == (uint32_t)-800735533);
-    CHECK(valset_value(sent[5], sent_length[5], 0x4003000B) == 29300);
-    CHECK(valset_value(sent[5], sent_length[5], 0x2003000C) == 70);
-    CHECK(valset_value(sent[5], sent_length[5], 0x2003000D) == (uint8_t)(int8_t)-10);
-    CHECK(valset_value(sent[5], sent_length[5], 0x2003000E) == 42);
+    CHECK(valset_value(sent[5], sent_length[5], 0x2091035F) == 0);
+    CHECK(valset_value(sent[5], sent_length[5], 0x20910304) == 0);
+    CHECK(valset_value(sent[6], sent_length[6], 0x20030001) == 0);
+    CHECK(valset_value(sent[7], sent_length[7], 0x20030001) == 2);
+    CHECK(valset_value(sent[7], sent_length[7], 0x20030002) == 1);
+    CHECK(valset_value(sent[7], sent_length[7], 0x40030009) == 406028098);
+    CHECK(valset_value(sent[7], sent_length[7], 0x4003000A) == (uint32_t)-800735533);
+    CHECK(valset_value(sent[7], sent_length[7], 0x4003000B) == 29300);
+    CHECK(valset_value(sent[7], sent_length[7], 0x2003000C) == 70);
+    CHECK(valset_value(sent[7], sent_length[7], 0x2003000D) == (uint8_t)(int8_t)-10);
+    CHECK(valset_value(sent[7], sent_length[7], 0x2003000E) == 42);
 
     // Then the corrections on: MSM4 for each constellation and the position every second, the GLONASS biases every 10
     const uint32_t ONCE_A_SECOND[] = { 0x209102BE, 0x2091035F, 0x20910364, 0x20910369, 0x2091036E };
-    for (size_t i = 0; i < 5; i++) CHECK(valset_value(sent[6], sent_length[6], ONCE_A_SECOND[i]) == 1);
-    CHECK(valset_value(sent[6], sent_length[6], 0x20910304) == 10);
+    for (size_t i = 0; i < 5; i++) CHECK(valset_value(sent[8], sent_length[8], ONCE_A_SECOND[i]) == 1);
+    CHECK(valset_value(sent[8], sent_length[8], 0x20910304) == 10);
+
+    // Running, it asks for the standalone fix with the rest of its status
+    sent_count = 0;
+    base_tick(&base, 5000);
+    bool standalone_polled = false;
+    for (int i = 0; i < sent_count; i++) standalone_polled |= sent[i][2] == UBX_CLASS_NAV2 && sent[i][3] == UBX_NAV_PVT;
+    CHECK(standalone_polled);
+}
+
+static void feed_nak(base_station_t *base, uint8_t id)
+{
+    uint8_t nak[2] = { UBX_CLASS_CFG, id };
+    feed_message(base, UBX_CLASS_ACK, UBX_ACK_NAK, nak, 2);
+}
+
+// An older module refuses the new settings: it is still configured and runs, and the standalone fix is not asked for
+static void test_optional_settings_refused(void)
+{
+    static base_station_t base;
+    base_hal_t hal = { .serial_write = record_write, .serial_set_baud = no_baud, .network_ready = no_network };
+    base_caster_settings_t settings = { .port = 2101 };
+    base_mode_t mode = { .kind = BASE_MODE_FIXED };
+    const char *error = NULL;
+    CHECK(fixed_position_parse("40.602809870", "-80.073553310", "293.0042", &mode.fixed, &error));
+    sent_count = 0;
+    base_init(&base, &hal, &settings, &mode, 0);
+    base_tick(&base, 1000);
+    uint8_t answer[10] = { 1, 0, 0, 0, 0x01, 0x00, 0x21, 0x30, 0xE8, 0x03 };
+    feed_message(&base, UBX_CLASS_CFG, UBX_CFG_VALGET, answer, sizeof(answer));
+
+    static char json[1500];
+    int before = sent_count;
+    for (int i = 0; i < 20; i++) {
+        base_tick(&base, 1100 + 10 * i);
+        if (sent_count > before) {
+            before = sent_count;
+            const uint8_t *last = sent[sent_count - 1];
+            bool optional = valset_value(last, sent_length[sent_count - 1], 0x20920002) != -1
+                            || valset_value(last, sent_length[sent_count - 1], 0x10170001) != -1;
+            if (optional) feed_nak(&base, UBX_CFG_VALSET);
+            else feed_ack(&base, UBX_CFG_VALSET);
+        }
+        base_status_json(&base, json, sizeof(json));
+        if (strstr(json, "\"phase\":\"running\"") != NULL) break;
+    }
+    CHECK(strstr(json, "\"phase\":\"running\"") != NULL);
+    CHECK(sent_count == 1 + 7 + 1);    // Each refused once, and not sent again
+    CHECK(strstr(json, "GPS_NOT_CONNECTED") == NULL);
+
+    sent_count = 0;
+    base_tick(&base, 5000);
+    CHECK(sent_count > 0);
+    for (int i = 0; i < sent_count; i++) CHECK(sent[i][2] != UBX_CLASS_NAV2);
 }
 
 // --- Direct link -------------------------------------------------------------------------------
@@ -608,6 +667,512 @@ static void test_direct_drops_a_stuck_rover(void)
     CHECK(direct_server_rover_count(&server) == 0);
     CHECK(server.rovers[0].fd == -1);
     close(ends[1]);
+}
+
+// --- Position check ----------------------------------------------------------------------------
+
+// A sky of satellites spread over elevation and azimuth, each with the residual a base whose antenna is (east, north,
+// up) metres from its configured position would see: -u.d, a clock part every satellite shares, and up to a metre of
+// noise either way, rounded to the 0.1 m the module reports
+static unsigned noise_state = 12345;
+static double noise(void)
+{
+    noise_state = noise_state * 1103515245u + 12345u;
+    return ((noise_state >> 8) & 0xFFFF) / 32767.5 - 1.0;
+}
+
+static size_t make_sky(position_check_satellite_t *sky, size_t count, double east, double north, double up, double clock)
+{
+    const double rad = 3.14159265358979323846 / 180.0;
+    for (size_t i = 0; i < count; i++) {
+        int elevation = 10 + (int)((i * 37) % 76), azimuth = (int)((i * 83) % 360);
+        double e = cos(elevation * rad) * sin(azimuth * rad), n = cos(elevation * rad) * cos(azimuth * rad), u = sin(elevation * rad);
+        double residual = -(e * east + n * north + u * up) + clock + noise();
+        sky[i] = (position_check_satellite_t){ .elevation = (int8_t)elevation, .azimuth = (int16_t)azimuth,
+                                               .residual_dm = (int16_t)lround(residual * 10), .used = true };
+    }
+    return count;
+}
+
+static bool near(double value, double wanted, double within) { return fabs(value - wanted) <= within; }
+
+static void test_position_offset(void)
+{
+    position_check_satellite_t sky[40];
+    position_offset_t offset;
+    char words[120];
+
+    // The base of 2026-12-06: its fixed height 251 m below the antenna, with the clock far off as well
+    size_t count = make_sky(sky, 24, 0, 0, 251, 3000);
+    CHECK(position_offset_estimate(sky, count, &offset) == POSITION_OFFSET_OK);
+    CHECK(near(offset.up_m, 251, 2) && near(offset.east_m, 0, 1.5) && near(offset.north_m, 0, 1.5));
+    CHECK(near(offset.clock_m, 3000, 2));
+    CHECK(offset.satellites == 24 && offset.rms_m < 1.0f && offset.dop < 3.0f);
+    position_offset_words(offset.east_m, offset.north_m, offset.up_m, "fixed position", words, sizeof(words));
+    CHECK(strcmp(words, "the fixed position looks about 250 m too low") == 0);
+
+    // A survey that ended 13 m south-west of the antenna: the antenna is 13 m north-east of where the base says
+    count = make_sky(sky, 24, 9.19, 9.19, 0, -40);
+    CHECK(position_offset_estimate(sky, count, &offset) == POSITION_OFFSET_OK);
+    CHECK(near(offset.east_m, 9.19, 1.5) && near(offset.north_m, 9.19, 1.5) && near(offset.up_m, 0, 2.5));
+    position_offset_words(offset.east_m, offset.north_m, offset.up_m, "surveyed position", words, sizeof(words));
+    CHECK(strcmp(words, "the surveyed position looks about 13 m south-west of the antenna") == 0);
+
+    // The same with as few satellites as it takes
+    count = make_sky(sky, POSITION_CHECK_MIN_SATELLITES, 9.19, 9.19, 0, 0);
+    CHECK(position_offset_estimate(sky, count, &offset) == POSITION_OFFSET_OK);
+    CHECK(near(hypot(offset.east_m, offset.north_m), 13, 4));
+
+    // That survey's height, 167 m low, is what matters next to its 7.8 m sideways
+    count = make_sky(sky, 24, 5.5, 5.5, 167, 0);
+    CHECK(position_offset_estimate(sky, count, &offset) == POSITION_OFFSET_OK);
+    position_offset_words(offset.east_m, offset.north_m, offset.up_m, "surveyed position", words, sizeof(words));
+    CHECK(strcmp(words, "the surveyed position looks about 170 m too low") == 0);
+
+    // Right, apart from the noise
+    count = make_sky(sky, 24, 0, 0, 0, 12);
+    CHECK(position_offset_estimate(sky, count, &offset) == POSITION_OFFSET_OK);
+    CHECK(sqrt(offset.east_m * offset.east_m + offset.north_m * offset.north_m + offset.up_m * offset.up_m) < 3);
+    position_offset_words(offset.east_m, offset.north_m, offset.up_m, "fixed position", words, sizeof(words));
+    CHECK(strcmp(words, "the fixed position looks right, to within a few meters") == 0);
+
+    // One satellite 80 m out, as from a reflection, is left out and changes nothing
+    count = make_sky(sky, 20, 9.19, 9.19, 0, 0);
+    sky[7].residual_dm = (int16_t)(sky[7].residual_dm + 800);
+    CHECK(position_offset_estimate(sky, count, &offset) == POSITION_OFFSET_OK);
+    CHECK(offset.satellites == 19);
+    CHECK(near(offset.east_m, 9.19, 1.5) && near(offset.north_m, 9.19, 1.5) && near(offset.up_m, 0, 2.5));
+
+    // Satellites the module does not use, and those too low or with no elevation, are not counted
+    count = make_sky(sky, 24, 0, 0, 251, 0);
+    for (size_t i = 0; i < count; i += 2) sky[i].residual_dm = 30000, sky[i].used = false;
+    sky[1].elevation = -91;
+    sky[3].elevation = 2;
+    CHECK(position_offset_estimate(sky, count, &offset) == POSITION_OFFSET_OK);
+    CHECK(offset.satellites == 10 && near(offset.up_m, 251, 3));
+
+    // Too few
+    count = make_sky(sky, POSITION_CHECK_MIN_SATELLITES - 1, 0, 0, 251, 0);
+    CHECK(position_offset_estimate(sky, count, &offset) == POSITION_OFFSET_TOO_FEW);
+
+    // All at one elevation: height and clock cannot be told apart
+    count = make_sky(sky, 12, 0, 0, 251, 0);
+    for (size_t i = 0; i < count; i++) sky[i].elevation = 45;
+    CHECK(position_offset_estimate(sky, count, &offset) == POSITION_OFFSET_POOR_SPREAD);
+
+    // A module that leaves every residual at zero
+    count = make_sky(sky, 24, 0, 0, 0, 0);
+    for (size_t i = 0; i < count; i++) sky[i].residual_dm = 0;
+    CHECK(position_offset_estimate(sky, count, &offset) == POSITION_OFFSET_NO_RESIDUALS);
+
+    // Residuals that no one offset explains
+    count = make_sky(sky, 24, 0, 0, 0, 0);
+    for (size_t i = 0; i < count; i++) sky[i].residual_dm = (int16_t)((i % 2 ? 1 : -1) * (150 + 37 * (int)i));
+    CHECK(position_offset_estimate(sky, count, &offset) == POSITION_OFFSET_INCONSISTENT);
+
+    // The rest of the words
+    position_offset_words(0, 0, -42, "fixed position", words, sizeof(words));
+    CHECK(strcmp(words, "the fixed position looks about 42 m too high") == 0);
+    position_offset_words(-30, 0, 40, "fixed position", words, sizeof(words));
+    CHECK(strcmp(words, "the fixed position looks about 40 m too low and 30 m east of the antenna") == 0);
+    position_offset_words(0, -1234, 0, "fixed position", words, sizeof(words));
+    CHECK(strcmp(words, "the fixed position looks about 1230 m north of the antenna") == 0);
+}
+
+static void test_position_watch(void)
+{
+    static position_check_t check;
+    position_check_reset(&check);
+    position_offset_t far = { .up_m = 251, .satellites = 20 }, close = { .east_m = 2, .satellites = 20 };
+    float east, north, up;
+
+    CHECK(position_check_state(&check, 0) == POSITION_CHECK_OFF);
+    position_check_add(&check, POSITION_OFFSET_TOO_FEW, NULL, 1000);
+    CHECK(position_check_state(&check, 1000) == POSITION_CHECK_WAITING);
+
+    // Over the line, every 5 seconds: raised once that has lasted a minute, not before
+    uint32_t t = 10000;
+    for (; t < 10000 + POSITION_CHECK_HOLD_MS; t += 5000) {
+        position_check_add(&check, POSITION_OFFSET_OK, &far, t);
+        CHECK(position_check_state(&check, t) == POSITION_CHECK_OK);
+    }
+    // A sky too poor for one estimate does not start it again
+    position_check_add(&check, POSITION_OFFSET_POOR_SPREAD, NULL, t - 2000);
+    position_check_add(&check, POSITION_OFFSET_OK, &far, t);
+    CHECK(position_check_state(&check, t) == POSITION_CHECK_FAR);
+    CHECK(position_check_recent(&check, t, &east, &north, &up) == 12 && near(up, 251, 0.01));
+
+    // It stays raised, with nothing new, until estimates under the lower line have lasted a minute
+    CHECK(position_check_state(&check, t + 600000) == POSITION_CHECK_FAR);
+    position_offset_t middle = { .up_m = 25 };
+    position_check_add(&check, POSITION_OFFSET_OK, &middle, t += 5000);
+    CHECK(position_check_state(&check, t) == POSITION_CHECK_FAR);
+    uint32_t cleared_from = t + 5000;
+    for (t = cleared_from; t < cleared_from + POSITION_CHECK_HOLD_MS; t += 5000) {
+        position_check_add(&check, POSITION_OFFSET_OK, &close, t);
+        CHECK(position_check_state(&check, t) == POSITION_CHECK_FAR);
+    }
+    position_check_add(&check, POSITION_OFFSET_OK, &close, t);
+    CHECK(position_check_state(&check, t) == POSITION_CHECK_OK);
+    CHECK(position_check_recent(&check, t, &east, &north, &up) == 12 && near(east, 2, 0.01) && near(up, 0, 0.01));
+
+    // One estimate under the line on the way up starts the minute again
+    position_check_reset(&check);
+    position_check_add(&check, POSITION_OFFSET_OK, &far, 0);
+    position_check_add(&check, POSITION_OFFSET_OK, &close, 30000);
+    position_check_add(&check, POSITION_OFFSET_OK, &far, 35000);
+    position_check_add(&check, POSITION_OFFSET_OK, &far, 70000);
+    CHECK(position_check_state(&check, 70000) == POSITION_CHECK_OK);
+    position_check_add(&check, POSITION_OFFSET_OK, &far, 95000);
+    CHECK(position_check_state(&check, 95000) == POSITION_CHECK_FAR);
+
+    // Long without an estimate, it says so, and why when the module gives no residuals
+    position_check_reset(&check);
+    position_check_add(&check, POSITION_OFFSET_OK, &close, 0);
+    position_check_add(&check, POSITION_OFFSET_NO_RESIDUALS, NULL, 70000);
+    CHECK(position_check_state(&check, 70000) == POSITION_CHECK_NO_RESIDUALS);
+    CHECK(position_check_recent(&check, 70000, &east, &north, &up) == 0);
+}
+
+// --- The position check in the base ----------------------------------------------------------------
+
+// Finds the module and acknowledges each setting until the base reaches the phase named, or gives up after 200 ticks
+static uint32_t bring_up(base_station_t *base, uint32_t now, const char *phase)
+{
+    uint8_t answer[10] = { 1, 0, 0, 0, 0x01, 0x00, 0x21, 0x30, 0xE8, 0x03 };
+    base_tick(base, now);
+    feed_message(base, UBX_CLASS_CFG, UBX_CFG_VALGET, answer, sizeof(answer));
+    char wanted[48], json[1500];
+    snprintf(wanted, sizeof(wanted), "\"phase\":\"%s\"", phase);
+    int before = sent_count;
+    for (int i = 0; i < 200; i++) {
+        base_tick(base, now += 10);
+        if (sent_count > before) {
+            before = sent_count;
+            if (sent[sent_count - 1][3] == UBX_CFG_VALSET) feed_ack(base, UBX_CFG_VALSET);
+        }
+        base_status_json(base, json, sizeof(json));
+        if (strstr(json, wanted) != NULL) break;
+    }
+    CHECK(strstr(json, wanted) != NULL);
+    return now;
+}
+
+static void feed_pvt(base_station_t *base, uint8_t fix_type, int32_t height_mm, uint32_t h_acc_mm, uint32_t v_acc_mm)
+{
+    uint8_t pvt[92] = { 0 };
+    pvt[20] = fix_type;
+    pvt[21] = fix_type ? 0x01 : 0x00;    // gnssFixOK
+    pvt[23] = 20;
+    put_le32(pvt + 32, height_mm);
+    put_le32(pvt + 40, (int32_t)h_acc_mm);
+    put_le32(pvt + 44, (int32_t)v_acc_mm);
+    feed_ubx(base, UBX_NAV_PVT, pvt, sizeof(pvt));
+}
+
+// A UBX-NAV-SAT of these satellites, each with its residual
+static void feed_residuals(base_station_t *base, const position_check_satellite_t *sky, size_t count)
+{
+    static uint8_t message[8 + 12 * 40];
+    memset(message, 0, sizeof(message));
+    message[4] = 1;
+    message[5] = (uint8_t)count;
+    for (size_t i = 0; i < count; i++) {
+        uint8_t *entry = message + 8 + 12 * i;
+        entry[0] = (uint8_t)(i % 4 == 3 ? 6 : i % 4);
+        entry[1] = (uint8_t)(i + 1);
+        entry[2] = 42;
+        entry[3] = (uint8_t)sky[i].elevation;
+        entry[4] = (uint8_t)sky[i].azimuth;
+        entry[5] = (uint8_t)(sky[i].azimuth >> 8);
+        entry[6] = (uint8_t)sky[i].residual_dm;
+        entry[7] = (uint8_t)((uint16_t)sky[i].residual_dm >> 8);
+        entry[8] = sky[i].used ? 0x08 : 0x00;
+    }
+    feed_ubx(base, UBX_NAV_SAT, message, (uint16_t)(8 + 12 * count));
+}
+
+// Seconds of a base in time mode: a NAV-PVT each second, as it is polled, and every 5 a satellite list with the
+// residuals the antenna being (east, north, up) from the position given leaves
+static uint32_t time_mode_for(base_station_t *base, uint32_t now, int seconds, double east, double north, double up)
+{
+    position_check_satellite_t sky[24];
+    for (int s = 0; s < seconds; s++) {
+        base_tick(base, now += 1000);
+        feed_pvt(base, 5, 34400, 0, 0);
+        if (s % 5 == 0) feed_residuals(base, sky, make_sky(sky, 24, east, north, up, 150));
+    }
+    return now;
+}
+
+static void test_base_position_check(void)
+{
+    static base_station_t base;
+    base_hal_t hal = { .serial_write = record_write, .serial_set_baud = no_baud, .network_ready = no_network };
+    base_caster_settings_t settings = { .port = 2101 };
+    base_mode_t mode = { .kind = BASE_MODE_FIXED };
+    const char *error = NULL;
+    // The real base's position, with the height it had for weeks: 34.4 m above the ellipsoid, 251 m too low
+    CHECK(fixed_position_parse("40.60288940", "-80.07347971", "34.4", &mode.fixed, &error));
+    sent_count = 0;
+    base_init(&base, &hal, &settings, &mode, 0);
+    uint32_t now = bring_up(&base, 1000, "running");
+
+    static char json[1500];
+    base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "\"position_check\":{\"state\":\"off\"}") != NULL);
+
+    // In time mode, a module that reports no residuals is said to
+    position_check_satellite_t sky[24];
+    feed_pvt(&base, 5, 34400, 0, 0);
+    make_sky(sky, 24, 0, 0, 0, 0);
+    for (int i = 0; i < 24; i++) sky[i].residual_dm = 0;
+    feed_residuals(&base, sky, 24);
+    base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "\"position_check\":{\"state\":\"no_residuals\"}") != NULL);
+
+    // A satellite list every 5 seconds with the residuals a wrong height leaves, in time mode: the first 55 seconds
+    // of them are not yet enough
+    now = time_mode_for(&base, now, 60, 0, 0, 251);
+    CHECK(!(base.errors & BASE_ERROR_POSITION_FAR));
+    base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "\"position_check\":{\"state\":\"ok\",") != NULL);
+    now = time_mode_for(&base, now, 1, 0, 0, 251);
+    CHECK(base.errors & BASE_ERROR_POSITION_FAR);
+
+    int length = base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "\"position_check\":{\"state\":\"far\",\"source\":\"residuals\",") != NULL);
+    CHECK(strstr(json, "\"satellites\":24,") != NULL);
+    CHECK(strstr(json, "\"words\":\"the fixed position looks about 250 m too low\"}") != NULL);
+    CHECK(strstr(json, ",\"BASE_POSITION_FAR\"]}") != NULL);
+    // Still within the margin the web page and MQTT keep
+    CHECK(length > 0 && length < 1100);
+
+    // A module that doubts its position may drop out of time mode for a while: the warning stays
+    feed_pvt(&base, 3, 285000, 1500, 2500);
+    feed_residuals(&base, sky, make_sky(sky, 24, 0, 0, 0, 0));
+    CHECK(base.errors & BASE_ERROR_POSITION_FAR);
+
+    // A new position is checked afresh, and the warning goes with the old one
+    now = time_mode_for(&base, now, 10, 0, 0, 251);
+    CHECK(base.errors & BASE_ERROR_POSITION_FAR);
+    CHECK(base_set_fixed(&base, "40.60288940", "-80.07347971", "285.474", &error));
+    base_tick(&base, now += 10);
+    CHECK(!(base.errors & BASE_ERROR_POSITION_FAR));
+    base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "\"position_check\":{\"state\":\"off\"}") != NULL);
+}
+
+// The module's standalone fix (UBX-NAV2-PVT): 3D, gnssFixOK, at this position
+static void feed_standalone(base_station_t *base, int32_t latitude_e7, int32_t longitude_e7, int32_t height_mm)
+{
+    uint8_t pvt[92] = { 0 };
+    pvt[20] = 3;
+    pvt[21] = 0x01;
+    pvt[23] = 18;
+    put_le32(pvt + 24, longitude_e7);
+    put_le32(pvt + 28, latitude_e7);
+    put_le32(pvt + 32, height_mm);
+    put_le32(pvt + 40, 1500);
+    put_le32(pvt + 44, 2500);
+    feed_message(base, UBX_CLASS_NAV2, UBX_NAV_PVT, pvt, sizeof(pvt));
+}
+
+// Seconds in time mode with a standalone fix each second: the antenna at (latitude, longitude, height), and the
+// residuals a position (east, north, up) away from it leaves
+static uint32_t standalone_for(base_station_t *base, uint32_t now, int seconds, int32_t latitude_e7, int32_t longitude_e7,
+                               int32_t height_mm, double east, double north, double up)
+{
+    position_check_satellite_t sky[24];
+    for (int s = 0; s < seconds; s++) {
+        base_tick(base, now += 1000);
+        feed_pvt(base, 5, 34400, 0, 0);
+        feed_standalone(base, latitude_e7, longitude_e7, height_mm);
+        if (s % 5 == 0) feed_residuals(base, sky, make_sky(sky, 24, east, north, up, 150));
+    }
+    return now;
+}
+
+static void test_base_standalone_check(void)
+{
+    static base_station_t base;
+    base_hal_t hal = { .serial_write = record_write, .serial_set_baud = no_baud, .network_ready = no_network };
+    base_caster_settings_t settings = { .port = 2101 };
+    base_mode_t mode = { .kind = BASE_MODE_FIXED };
+    const char *error = NULL;
+    static char json[1500];
+
+    // The right position, with the antenna 13 m off it to the north-east, as the survey midway was: shown, but under the
+    // line for a warning
+    CHECK(fixed_position_parse("40.60288940", "-80.07347971", "285.474", &mode.fixed, &error));
+    sent_count = 0;
+    base_init(&base, &hal, &settings, &mode, 0);
+    uint32_t now = bring_up(&base, 1000, "running");
+    // 9.19 m north is 828e-7 degrees here, and 9.19 m east 1087e-7
+    now = standalone_for(&base, now, 90, 406028894 + 828, -800734797 + 1087, 285474 + 400, 9.19, 9.19, 0.4);
+    CHECK(!(base.errors & BASE_ERROR_POSITION_FAR));
+    base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "\"position_check\":{\"state\":\"ok\",\"source\":\"standalone\",") != NULL);
+    CHECK(strstr(json, "\"satellites\":18,") != NULL);
+    CHECK(strstr(json, "\"words\":\"the fixed position looks about 13 m south-west of the antenna\"") != NULL);
+    // The residuals' answer alongside, for comparing the two on a real module
+    const char *fit = strstr(json, ",\"fit\":[");
+    double fit_east = 0, fit_north = 0, fit_up = 0;
+    CHECK(fit != NULL && sscanf(fit, ",\"fit\":[%lf,%lf,%lf]}", &fit_east, &fit_north, &fit_up) == 3);
+    CHECK(near(fit_east, 9.19, 1.0) && near(fit_north, 9.19, 1.0) && near(fit_up, 0.4, 1.5));
+
+    // The height entered 251 m too low: the standalone fix says so within a minute
+    CHECK(base_set_fixed(&base, "40.60288940", "-80.07347971", "34.4", &error));
+    sent_count = 0;
+    now = bring_up(&base, now, "running");
+    now = standalone_for(&base, now, 60, 406028894, -800734797, 285474, 0, 0, 251);
+    CHECK(!(base.errors & BASE_ERROR_POSITION_FAR));
+    now = standalone_for(&base, now, 2, 406028894, -800734797, 285474, 0, 0, 251);
+    CHECK(base.errors & BASE_ERROR_POSITION_FAR);
+    int length = base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "\"position_check\":{\"state\":\"far\",\"source\":\"standalone\",") != NULL);
+    CHECK(strstr(json, "\"words\":\"the fixed position looks about 250 m too low\"") != NULL);
+    CHECK(length > 0 && length < 1100);
+
+    // Without the standalone fix, the residuals take over, and still find it far
+    now = time_mode_for(&base, now, 10, 0, 0, 251);
+    CHECK(base.errors & BASE_ERROR_POSITION_FAR);
+    base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "\"source\":\"residuals\"") != NULL);
+}
+
+// The module's own check of a fixed position, passed on as soon as it says so, and for 10 minutes after
+static void test_module_warning(void)
+{
+    static base_station_t base;
+    base_hal_t hal = { .serial_write = record_write, .serial_set_baud = no_baud, .network_ready = no_network };
+    base_caster_settings_t settings = { .port = 2101 };
+    base_mode_t mode = { .kind = BASE_MODE_FIXED };
+    const char *error = NULL;
+    static char json[1500];
+    CHECK(fixed_position_parse("40.60288940", "-80.07347971", "34.4", &mode.fixed, &error));
+    sent_count = 0;
+    base_init(&base, &hal, &settings, &mode, 0);
+    uint32_t now = bring_up(&base, 1000, "running");
+
+    const char text[] = "Base station position seems incorrect\"\x01";
+    feed_message(&base, UBX_CLASS_INF, UBX_INF_WARNING, (const uint8_t *)text, (uint16_t)(sizeof(text) - 1));
+    CHECK(base.errors & BASE_ERROR_POSITION_FAR);
+    base_status_json(&base, json, sizeof(json));
+    // Made safe for JSON as it was read
+    CHECK(strstr(json, "\"module_message\":\"Base station position seems incorrect  \",") != NULL);
+
+    // The longest the status gets: every error, the longest message, and the check with both answers
+    static char longest[1500];
+    char long_text[100];
+    memset(long_text, 'x', sizeof(long_text));
+    feed_message(&base, UBX_CLASS_INF, UBX_INF_ERROR, (const uint8_t *)long_text, sizeof(long_text));
+    now = standalone_for(&base, now, 6, 406028894, -800734797, 285474, 0, 0, 251);
+    base.errors = 0x3FF;
+    int length = base_status_json(&base, longest, sizeof(longest));
+    CHECK(strstr(longest, "\"fit\":[") != NULL && strstr(longest, "\"module_message\":\"xxx") != NULL);
+    CHECK(length > 0 && length < 1100);
+    base.errors = BASE_ERROR_POSITION_FAR;
+
+    // Other messages are shown, and do not raise it
+    now = time_mode_for(&base, now, 610, 0, 0, 0);
+    CHECK(!(base.errors & BASE_ERROR_POSITION_FAR));
+    base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "module_message") == NULL);
+    const char other[] = "Antenna short";
+    feed_message(&base, UBX_CLASS_INF, UBX_INF_ERROR, (const uint8_t *)other, (uint16_t)(sizeof(other) - 1));
+    CHECK(!(base.errors & BASE_ERROR_POSITION_FAR));
+    base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "\"module_message\":\"Antenna short\",") != NULL);
+}
+
+static void test_survey_starts_from_a_settled_fix(void)
+{
+    static base_station_t base;
+    base_hal_t hal = { .serial_write = record_write, .serial_set_baud = no_baud, .network_ready = no_network };
+    base_caster_settings_t settings = { .port = 2101 };
+    base_mode_t mode = { .kind = BASE_MODE_SURVEY, .survey_accuracy_mm = 2000, .survey_seconds = 300 };
+    sent_count = 0;
+    base_init(&base, &hal, &settings, &mode, 0);
+    uint32_t now = bring_up(&base, 1000, "settling");
+    base_tick(&base, now += 10);
+
+    // The mode off, then the navigation restarted without its last position, and no survey yet
+    int restarts = 0, surveys = 0;
+    for (int i = 0; i < sent_count; i++) {
+        if (sent[i][2] == UBX_CLASS_CFG && sent[i][3] == 0x04) {
+            restarts++;
+            CHECK(sent_length[i] == 8 + 4 && sent[i][6] == 0x10 && sent[i][7] == 0x00 && sent[i][8] == 0x02);
+        }
+        if (valset_value(sent[i], sent_length[i], 0x20030001) == 0) CHECK(restarts == 0);
+        if (valset_value(sent[i], sent_length[i], 0x20030001) == 1) surveys++;
+    }
+    CHECK(restarts == 1 && surveys == 0);
+
+    // A fix from before the restart takes effect does not count
+    feed_pvt(&base, 3, 285000, 1500, 2500);
+    CHECK(!base.settling);
+
+    // Then a fix that is not good enough, and one whose height is still on its way
+    uint32_t t = now + 3000;
+    base_tick(&base, t);
+    feed_pvt(&base, 3, 285000, 12000, 20000);
+    CHECK(!base.settling);
+    for (int i = 0; i < 20; i++) {
+        base_tick(&base, t += 1000);
+        feed_pvt(&base, 3, 120000 + 8000 * i, 1500, 2500);
+    }
+    CHECK(base.settling && t - base.settled_since_ms < 2000);
+
+    // Steady: the survey starts once that has held for 30 seconds, not before
+    uint32_t steady_from = t + 1000;
+    for (t = steady_from; t - steady_from < base.settle_hold_ms; t += 1000) {
+        sent_count = 0;
+        base_tick(&base, t);
+        feed_pvt(&base, 3, 285400 + (int32_t)(t % 3000), 1500, 2500);
+        for (int i = 0; i < sent_count; i++) CHECK(valset_value(sent[i], sent_length[i], 0x20030001) == -1);
+    }
+    char json[1500];
+    base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "\"phase\":\"settling\"") != NULL);
+    int survey_at = -1;
+    sent_count = 0;
+    for (int i = 0; i < 10 && survey_at < 0; i++) {
+        base_tick(&base, t += 10);
+        for (int j = 0; j < sent_count; j++) {
+            if (valset_value(sent[j], sent_length[j], 0x20030001) == 1) survey_at = j;
+        }
+    }
+    CHECK(survey_at >= 0 && valset_value(sent[survey_at], sent_length[survey_at], 0x40030010) == 300);
+    feed_ack(&base, UBX_CFG_VALSET);
+    base_tick(&base, t += 10);
+    base_status_json(&base, json, sizeof(json));
+    CHECK(strstr(json, "\"phase\":\"surveying\"") != NULL);
+
+    // A module found again needs no second restart, and a survey never waits more than 3 minutes
+    sent_count = 0;
+    base_tick(&base, t += 6000);    // Silence: it is looked for again
+    t = bring_up(&base, t, "settling");
+    for (int i = 0; i < sent_count; i++) CHECK(!(sent[i][2] == UBX_CLASS_CFG && sent[i][3] == 0x04));
+    uint32_t settle_start = t;
+    while (t - settle_start < 180000) {
+        base_tick(&base, t += 1000);
+        feed_pvt(&base, 0, 0, 0, 0);
+        base_status_json(&base, json, sizeof(json));
+        if (strstr(json, "\"phase\":\"settling\"") == NULL) break;
+    }
+    CHECK(t - settle_start >= 179000);
+    CHECK(strstr(json, "\"phase\":\"configuring\"") != NULL);
+
+    // Asking for a survey again restarts the navigation again
+    sent_count = 0;
+    base_set_survey(&base, 2000, 300);
+    base_tick(&base, t += 10);
+    t = bring_up(&base, t, "settling");
+    base_tick(&base, t += 10);
+    restarts = 0;
+    for (int i = 0; i < sent_count; i++) restarts += sent[i][2] == UBX_CLASS_CFG && sent[i][3] == 0x04;
+    CHECK(restarts == 1);
 }
 
 // --- Updates -----------------------------------------------------------------------------------
@@ -653,9 +1218,16 @@ int main(void)
     test_page_data();
     test_bands();
     test_configuration_messages();
+    test_optional_settings_refused();
     test_direct_requests();
     test_direct_drops_a_stuck_rover();
     test_update_policy();
+    test_position_offset();
+    test_position_watch();
+    test_base_position_check();
+    test_base_standalone_check();
+    test_module_warning();
+    test_survey_starts_from_a_settled_fix();
 
     printf(failures ? "%d FAILED\n" : "all core tests passed\n", failures);
     return failures ? 1 : 0;

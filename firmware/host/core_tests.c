@@ -9,8 +9,11 @@
 
 #include "../src/core/base_station.h"
 #include "../src/core/caster.h"
+#include "../src/core/control.h"
+#include "../src/core/crypto.h"
 #include "../src/core/direct_server.h"
 #include "../src/core/fixed_position.h"
+#include "../src/core/gnss_clock.h"
 #include "../src/core/gnss_stream.h"
 #include "../src/core/position_check.h"
 #include "../src/core/update_policy.h"
@@ -1209,8 +1212,795 @@ static void test_update_policy(void)
     CHECK(!update_waits_for_rover(true, 0, true));
 }
 
+// --- Hashing ---------------------------------------------------------------------------------------
+
+static void hex_of(const uint8_t *data, size_t length, char *out)
+{
+    for (size_t i = 0; i < length; i++) sprintf(out + 2 * i, "%02x", data[i]);
+}
+
+static bool digest_is(const uint8_t digest[CRYPTO_SHA256_BYTES], const char *hex)
+{
+    char text[2 * CRYPTO_SHA256_BYTES + 1];
+    hex_of(digest, CRYPTO_SHA256_BYTES, text);
+    return strcmp(text, hex) == 0;
+}
+
+// The host's own SHA-256 and HMAC, which stand in for mbedtls's here, against the standards' own examples
+static void test_sha256(void)
+{
+    uint8_t digest[CRYPTO_SHA256_BYTES];
+
+    CHECK(crypto_sha256("", 0, digest));
+    CHECK(digest_is(digest, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    CHECK(crypto_sha256("abc", 3, digest));
+    CHECK(digest_is(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    const char *two_blocks = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    CHECK(crypto_sha256(two_blocks, strlen(two_blocks), digest));
+    CHECK(digest_is(digest, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    static uint8_t million[1000000];
+    memset(million, 'a', sizeof(million));
+    CHECK(crypto_sha256(million, sizeof(million), digest));
+    CHECK(digest_is(digest, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
+
+    // RFC 4231, test case 2, in two parts as a signature's topic and body are
+    CHECK(crypto_hmac_sha256((const uint8_t *)"Jefe", 4, "what do ya", 10, " want for nothing?", 18, digest));
+    CHECK(digest_is(digest, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+
+    // Test case 6: a key longer than a block is hashed first
+    uint8_t long_key[131];
+    memset(long_key, 0xaa, sizeof(long_key));
+    const char *data = "Test Using Larger Than Block-Size Key - Hash Key First";
+    CHECK(crypto_hmac_sha256(long_key, sizeof(long_key), data, strlen(data), NULL, 0, digest));
+    CHECK(digest_is(digest, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"));
+}
+
+// --- The portal's signed commands -----------------------------------------------------------------
+//
+// The vectors are the protocol's own (signing-vectors.json, kept in the aximetric and gps-rider repositories), which
+// the portal and the mower reproduce too. Their master secret is for tests only.
+
+#define VECTOR_MAC "aa-bb-cc-dd-ee-ff"
+#define KEY1_TEXT "MvvgtBPYvC0w4xEf9y07yxSA6bJAp7p334jezxvOVx0"
+#define KEY2_TEXT "F6LhegMv6Tc67xIf0WCS29QGLqjMBtK0TrIOlWEZHgk"
+#define KEY1_CODE "rider-key:v1:1:" KEY1_TEXT
+#define KEY2_CODE "rider-key:v1:2:" KEY2_TEXT
+#define MOWER_CONTROL "riders/" VECTOR_MAC "/control"
+#define BASE_CONTROL "bases/" VECTOR_MAC "/control"
+#define BASE_RESPONSES "bases/" VECTOR_MAC "/responses"
+#define NOW_UTC 1794100000000LL
+
+static const char DRIVE_BODY[] = "{\"type\":\"drive\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000000,\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"session\":\"s1\",\"seq\":7,\"head\":0.25,\"side\":-0.1}";
+static const char DRIVE_ENVELOPE[] = "{\"v\":1,\"kid\":1,\"body\":\"{\\\"type\\\":\\\"drive\\\",\\\"mac\\\":\\\"aa-bb-cc-dd-ee-ff\\\",\\\"ts\\\":1794100000000,\\\"nonce\\\":\\\"AAAAAAAAAAAAAAAAAAAAAA\\\",\\\"session\\\":\\\"s1\\\",\\\"seq\\\":7,\\\"head\\\":0.25,\\\"side\\\":-0.1}\",\"sig\":\"_A0ToHzPaFBDehxJLJYLkpj3n_i59dwCP8E8pPXbaKQ\"}";
+static const char ZONE_BODY[] = "{\"type\":\"zone_put\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000500,\"nonce\":\"BBBBBBBBBBBBBBBBBBBBBB\",\"zone\":{\"id\":\"z1\",\"version\":3,\"name\":\"Задний двор – back lawn ✓\",\"outer\":[[40.1,-80.1],[40.1001,-80.1],[40.1001,-80.0999]],\"holes\":[]}}";
+static const char RUN_BODY[] = "{\"type\":\"run\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100001000,\"nonce\":\"CCCCCCCCCCCCCCCCCCCCCC\",\"run_id\":\"r1\",\"state\":\"running\",\"sub\":\"follow\",\"progress\":0.42}";
+
+static control_key_t key_from(const char *code)
+{
+    control_key_t key = { 0 };
+    CHECK(control_parse_pairing_code(code, &key));
+    return key;
+}
+
+// A string as JSON.stringify writes one, which is how the portal and the mower put a body in its envelope
+static void quoted(const char *text, char *out, size_t capacity)
+{
+    size_t n = 0;
+    out[n++] = '"';
+    for (const char *p = text; *p && n + 3 < capacity; p++) {
+        if (*p == '"' || *p == '\\') out[n++] = '\\';
+        out[n++] = *p;
+    }
+    out[n++] = '"';
+    out[n] = '\0';
+}
+
+// A string as the portal's C# writer puts it, with every quote and everything not ASCII as \uXXXX, and what is past
+// U+FFFF as a surrogate pair
+static void quoted_escaped(const char *text, char *out, size_t capacity)
+{
+    size_t n = 0;
+    out[n++] = '"';
+    for (const unsigned char *p = (const unsigned char *)text; *p && n + 16 < capacity;) {
+        uint32_t code;
+        int extra;
+        if (*p < 0x80) { code = *p; extra = 0; }
+        else if (*p < 0xE0) { code = *p & 0x1F; extra = 1; }
+        else if (*p < 0xF0) { code = *p & 0x0F; extra = 2; }
+        else { code = *p & 0x07; extra = 3; }
+        p++;
+        for (int i = 0; i < extra; i++) code = code << 6 | (*p++ & 0x3F);
+
+        if (code == '"' || code >= 0x80) {
+            if (code >= 0x10000) {
+                code -= 0x10000;
+                n += (size_t)sprintf(out + n, "\\u%04x\\u%04x", 0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF));
+            } else {
+                n += (size_t)sprintf(out + n, "\\u%04X", code);
+            }
+        } else {
+            if (code == '\\') out[n++] = '\\';
+            out[n++] = (char)code;
+        }
+    }
+    out[n++] = '"';
+    out[n] = '\0';
+}
+
+// An envelope as the portal seals one, with its body as JSON.stringify or C# writes it
+static void seal_test(const control_key_t *key, const char *topic, uint32_t kid, const char *body, bool escaped, char *out, size_t capacity)
+{
+    char sig[CONTROL_SIGNATURE_CHARS + 1];
+    CHECK(control_sign(key->key, topic, body, strlen(body), sig));
+    char text[3000];
+    if (escaped) quoted_escaped(body, text, sizeof(text));
+    else quoted(body, text, sizeof(text));
+    snprintf(out, capacity, "{\"v\":1,\"kid\":%u,\"body\":%s,\"sig\":\"%s\"}", kid, text, sig);
+}
+
+static void command_body(char *out, size_t capacity, const char *type, const char *mac, long long ts, const char *nonce)
+{
+    snprintf(out, capacity, "{\"type\":\"%s\",\"mac\":\"%s\",\"ts\":%lld,\"nonce\":\"%s\"}", type, mac, ts, nonce);
+}
+
+static control_error_t open_text(control_t *control, const char *text, bool have_utc, int64_t utc_ms, uint32_t now_ms, control_command_t *command)
+{
+    return control_open(control, text, strlen(text), have_utc, utc_ms, now_ms, command);
+}
+
+// A signed command for this base, as the portal sends it, checked at the time it was sent
+static control_error_t open_command(control_t *control, const control_key_t *key, const char *type, const char *nonce, uint32_t now_ms,
+                                    control_command_t *command)
+{
+    char body[300];
+    char envelope[700];
+    command_body(body, sizeof(body), type, VECTOR_MAC, NOW_UTC, nonce);
+    seal_test(key, BASE_CONTROL, key->generation, body, false, envelope, sizeof(envelope));
+    return open_text(control, envelope, true, NOW_UTC, now_ms, command);
+}
+
+static void test_signing_vectors(void)
+{
+    // The keys come from the master secret, with the mower's MAC and the generation
+    const char *master = "test-only-master-secret-do-not-use-0123456789";
+    const char *derive[] = { "rider-control|" VECTOR_MAC "|1", "rider-control|" VECTOR_MAC "|2" };
+    const char *keys[] = { KEY1_TEXT, KEY2_TEXT };
+    char text[64];
+    for (int i = 0; i < 2; i++) {
+        uint8_t derived[CONTROL_KEY_BYTES];
+        CHECK(crypto_hmac_sha256((const uint8_t *)master, strlen(master), derive[i], strlen(derive[i]), NULL, 0, derived));
+        CHECK(control_base64url(derived, sizeof(derived), text, sizeof(text)) == CONTROL_SIGNATURE_CHARS);
+        CHECK(strcmp(text, keys[i]) == 0);
+    }
+
+    // The pairing codes, and the fingerprints both sides show
+    control_key_t key1 = key_from(KEY1_CODE);
+    CHECK(key1.paired && key1.generation == 1);
+    CHECK(control_base64url(key1.key, sizeof(key1.key), text, sizeof(text)) == 43 && strcmp(text, KEY1_TEXT) == 0);
+    char fingerprint[CONTROL_FINGERPRINT_CHARS + 1];
+    control_fingerprint(key1.key, fingerprint);
+    CHECK(strcmp(fingerprint, "5eab8a27a9c3b5f2") == 0);
+
+    control_key_t key2 = key_from(KEY2_CODE);
+    CHECK(key2.paired && key2.generation == 2);
+    control_fingerprint(key2.key, fingerprint);
+    CHECK(strcmp(fingerprint, "3fbf91bc37f01851") == 0);
+
+    // As pasted, with spaces and a line break around it
+    control_key_t pasted = { 0 };
+    CHECK(control_parse_pairing_code("  " KEY1_CODE "\r\n", &pasted));
+    CHECK(pasted.generation == 1 && memcmp(pasted.key, key1.key, sizeof(key1.key)) == 0);
+    CHECK(control_parse_pairing_code("rider-key:v1:999999:" KEY1_TEXT, &pasted) && pasted.generation == 999999);
+
+    // Too small a buffer for base64url writes nothing
+    CHECK(control_base64url(key1.key, sizeof(key1.key), text, 43) == 0);
+
+    const char *bad[] = {
+        "",
+        KEY1_TEXT,
+        "rider-key:v2:1:" KEY1_TEXT,
+        "rider-key:v1::" KEY1_TEXT,
+        "rider-key:v1:0:" KEY1_TEXT,                                    // Generations start at 1
+        "rider-key:v1:1000000:" KEY1_TEXT,
+        "rider-key:v1:-1:" KEY1_TEXT,
+        "rider-key:v1:1 " KEY1_TEXT,
+        "rider-key:v1:1:MvvgtBPYvC0w4xEf9y07yxSA6bJAp7p334jezxvOVx",     // A character short
+        "rider-key:v1:1:" KEY1_TEXT "0",
+        "rider-key:v1:1:MvvgtBPYvC0w4xEf9y07yxSA6bJAp7p334jezxvOV+0",    // Standard base64, not base64url
+        "rider-key:v1:1:MvvgtBPYvC0w4xEf9y07yxSA6bJAp7p334jezxvOVx=",
+        "rider-key:v1:1:MvvgtBPYvC0w4xEf9y07yxSA6b Ap7p334jezxvOVx0",
+        "Rider-key:v1:1:" KEY1_TEXT,
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        control_key_t untouched = { .generation = 77 };
+        CHECK(!control_parse_pairing_code(bad[i], &untouched));
+        CHECK(!untouched.paired && untouched.generation == 77);
+    }
+
+    // Each case's signature, over its topic and body
+    char sig[CONTROL_SIGNATURE_CHARS + 1];
+    CHECK(control_sign(key1.key, MOWER_CONTROL, DRIVE_BODY, strlen(DRIVE_BODY), sig));
+    CHECK(strcmp(sig, "_A0ToHzPaFBDehxJLJYLkpj3n_i59dwCP8E8pPXbaKQ") == 0);
+    CHECK(control_sign(key1.key, MOWER_CONTROL, ZONE_BODY, strlen(ZONE_BODY), sig));
+    CHECK(strcmp(sig, "iNBbsx1F2dwGCzAoOglzC2cLH23vgc3Ep4IeFL6TRxk") == 0);
+    CHECK(control_sign(key2.key, "riders/" VECTOR_MAC "/run", RUN_BODY, strlen(RUN_BODY), sig));
+    CHECK(strcmp(sig, "I-HtatY5eTJscWFWOyojdqBhsWZqylxV24aOCK7rkT8") == 0);
+    // The same body for another topic is signed differently
+    CHECK(control_sign(key1.key, "riders/" VECTOR_MAC "/run", DRIVE_BODY, strlen(DRIVE_BODY), sig));
+    CHECK(strcmp(sig, "QnS72oiHvCSFc5f4HbikwG2pk0bBitXdMF6exIio24w") == 0);
+
+    // The envelopes are read as the portal and the mower write them. This one is the vectors' own, character for
+    // character, and the tests below seal theirs the same way.
+    char envelope[3000];
+    seal_test(&key1, MOWER_CONTROL, 1, DRIVE_BODY, false, envelope, sizeof(envelope));
+    CHECK(strcmp(envelope, DRIVE_ENVELOPE) == 0);
+
+    static control_t control;
+    control_command_t command;
+    control_init(&control, VECTOR_MAC, MOWER_CONTROL);
+    control_set_key(&control, &key1);
+    CHECK(open_text(&control, DRIVE_ENVELOPE, true, NOW_UTC, 1000, &command) == CONTROL_OK);
+    CHECK(strcmp(control.body, DRIVE_BODY) == 0);
+    CHECK(strcmp(command.type, "drive") == 0 && command.action == CONTROL_ACTION_UNKNOWN);
+    CHECK(strcmp(command.nonce, "AAAAAAAAAAAAAAAAAAAAAA") == 0 && command.ts == NOW_UTC);
+
+    // Text that is not ASCII, as it is in the vectors, and as the portal's C# writes it: every quote and every letter
+    // as \uXXXX. Either way it is the same body, and the same signature.
+    seal_test(&key1, MOWER_CONTROL, 1, ZONE_BODY, false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC + 500, 1000, &command) == CONTROL_OK);
+    CHECK(strcmp(control.body, ZONE_BODY) == 0);
+    seal_test(&key1, MOWER_CONTROL, 1, ZONE_BODY, true, envelope, sizeof(envelope));
+    CHECK(strstr(envelope, "\\u0022zone_put\\u0022") != NULL && strstr(envelope, "\\u0417\\u0430\\u0434") != NULL);
+    CHECK(strstr(envelope, "\\u2013 back lawn \\u2713") != NULL);
+    CHECK(open_text(&control, envelope, true, NOW_UTC + 500, 7000, &command) == CONTROL_OK);
+    CHECK(strcmp(control.body, ZONE_BODY) == 0);
+
+    // A second key generation, on another topic
+    control_init(&control, VECTOR_MAC, "riders/" VECTOR_MAC "/run");
+    control_set_key(&control, &key2);
+    seal_test(&key2, "riders/" VECTOR_MAC "/run", 2, RUN_BODY, false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC + 1000, 1000, &command) == CONTROL_OK);
+    CHECK(strcmp(control.body, RUN_BODY) == 0);
+
+    // Past U+FFFF, a surrogate pair in the envelope is the character's four bytes in the body
+    control_init(&control, VECTOR_MAC, BASE_CONTROL);
+    control_set_key(&control, &key1);
+    const char *emoji = "{\"type\":\"restart\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000000,\"nonce\":\"emoji-nonce-0001\",\"note\":\"\xF0\x9F\x98\x80\"}";
+    seal_test(&key1, BASE_CONTROL, 1, emoji, true, envelope, sizeof(envelope));
+    CHECK(strstr(envelope, "\\ud83d\\ude00") != NULL);
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_OK);
+    CHECK(strcmp(control.body, emoji) == 0);
+
+    // Half a pair on its own is U+FFFD, as Node writes it, so the base checks the bytes the portal signed
+    const char *lone_signed = "{\"type\":\"restart\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000000,\"nonce\":\"lone-surrogate-01\",\"note\":\"\xEF\xBF\xBD\"}";
+    CHECK(control_sign(key1.key, BASE_CONTROL, lone_signed, strlen(lone_signed), sig));
+    snprintf(envelope, sizeof(envelope),
+             "{\"v\":1,\"kid\":1,\"body\":\"{\\\"type\\\":\\\"restart\\\",\\\"mac\\\":\\\"aa-bb-cc-dd-ee-ff\\\",\\\"ts\\\":1794100000000,"
+             "\\\"nonce\\\":\\\"lone-surrogate-01\\\",\\\"note\\\":\\\"\\ud800\\\"}\",\"sig\":\"%s\"}", sig);
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_OK);
+    CHECK(strcmp(control.body, lone_signed) == 0);
+}
+
+static void test_control_checks(void)
+{
+    control_key_t key1 = key_from(KEY1_CODE);
+    control_key_t key2 = key_from(KEY2_CODE);
+    static control_t control;
+    control_init(&control, VECTOR_MAC, BASE_CONTROL);
+    control_set_key(&control, &key1);
+    control_command_t command;
+    char body[1200];
+    char envelope[3000];
+
+    for (int error = CONTROL_OK; error <= CONTROL_REPLAY; error++) CHECK(control_error_name((control_error_t)error) != NULL);
+    CHECK(strcmp(control_error_name(CONTROL_CLOCK_UNSYNCED), "CLOCK_UNSYNCED") == 0);
+    CHECK(strcmp(control_error_name(CONTROL_KEY_GENERATION), "KEY_GENERATION") == 0);
+
+    // Good: restart and bands_on, answered
+    CHECK(open_command(&control, &key1, "restart", "good-restart-0001", 1000, &command) == CONTROL_OK);
+    CHECK(command.error == CONTROL_OK && command.answer && command.action == CONTROL_ACTION_RESTART);
+    CHECK(strcmp(command.type, "restart") == 0 && strcmp(command.nonce, "good-restart-0001") == 0);
+    CHECK(command.have_ts && command.ts == NOW_UTC);
+    CHECK(open_command(&control, &key1, "bands_on", "good-bands-on-001", 1000, &command) == CONTROL_OK);
+    CHECK(command.answer && command.action == CONTROL_ACTION_BANDS_ON);
+
+    // A type the base does not know passes the checks, and is answered UNKNOWN_TYPE by whoever acts on it
+    CHECK(open_command(&control, &key1, "reboot", "good-unknown-0001", 1000, &command) == CONTROL_OK);
+    CHECK(command.answer && command.action == CONTROL_ACTION_UNKNOWN && strcmp(command.type, "reboot") == 0);
+    CHECK(open_command(&control, &key1, "restart_now_please_and_then_some_more", "good-unknown-0002", 1000, &command) == CONTROL_OK);
+    CHECK(command.action == CONTROL_ACTION_UNKNOWN && strlen(command.type) == CONTROL_MAX_TYPE);
+    CHECK(strncmp(command.type, "restart_now_please_and_then_some", CONTROL_MAX_TYPE) == 0);
+    // Not a restart with something hidden after it, and nothing unprintable reaches the log
+    CHECK(open_command(&control, &key1, "restart\\u0000", "good-unknown-0003", 1000, &command) == CONTROL_OK);
+    CHECK(command.action == CONTROL_ACTION_UNKNOWN && strcmp(command.type, "restart?") == 0);
+    CHECK(open_command(&control, &key1, "\\u0007bands_on", "good-unknown-0004", 1000, &command) == CONTROL_OK);
+    CHECK(command.action == CONTROL_ACTION_UNKNOWN && strcmp(command.type, "?bands_on") == 0);
+
+    // TOO_LARGE: more than the MQTT client's buffer. Exactly that much is still read.
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC, "exactly-1024-bytes");
+    seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    size_t length = strlen(envelope);
+    memset(envelope + length, ' ', CONTROL_MAX_MESSAGE + 1 - length);
+    envelope[CONTROL_MAX_MESSAGE + 1] = '\0';
+    CHECK(control_open(&control, envelope, CONTROL_MAX_MESSAGE + 1, true, NOW_UTC, 1000, &command) == CONTROL_TOO_LARGE && !command.answer);
+    CHECK(control_open(&control, envelope, CONTROL_MAX_MESSAGE, true, NOW_UTC, 1000, &command) == CONTROL_OK);
+
+    // MALFORMED: not JSON, not an object, or no string body. Never answered.
+    const char *malformed[] = {
+        "",
+        "not json",
+        "[1]",
+        "\"text\"",
+        "{\"v\":1}",
+        "{\"v\":1,\"body\":{}}",
+        "{\"v\":1,\"body\":null}",
+        "{\"v\":1,\"body\":\"{}\"} x",
+        "{\"v\":1,\"body\":\"{}\"",
+        "{\"v\":1,\"body\":\"a\tb\"}",            // A raw tab in a string
+        "{\"v\":1,\"body\":\"\\x\"}",            // No such escape
+        "{\"v\":1,\"body\":\"\\u12\"}",
+        "{\"v\":01,\"body\":\"{}\"}",
+        "{\"v\":1,,\"body\":\"{}\"}",
+        "{\"v\":1,\"body\":\"{}\",}",
+        "{'v':1,'body':'{}'}",
+        "{\"v\":1,\"body\":\"{}\",\"x\":tru}",
+        "{\"v\":1,\"body\":\"{}\",\"x\":-}",
+        "{\"v\":1,\"body\":\"{}\",\"x\":1.}",
+        "{\"v\":1,\"body\":\"{}\",\"x\":[1,]}",
+    };
+    for (size_t i = 0; i < sizeof(malformed) / sizeof(malformed[0]); i++) {
+        CHECK(open_text(&control, malformed[i], true, NOW_UTC, 1000, &command) == CONTROL_MALFORMED);
+        CHECK(!command.answer);
+    }
+    // A string cut short by a NUL is not taken as the end of the message
+    const char with_nul[] = "{\"v\":1,\"body\":\"{}\0\"}";
+    CHECK(control_open(&control, with_nul, sizeof(with_nul) - 1, true, NOW_UTC, 1000, &command) == CONTROL_MALFORMED);
+
+    // Nesting is bounded, so a message cannot use up the stack. Anything a command needs is far shallower. (Unsigned,
+    // so it gets as far as UNSIGNED once the envelope reads.)
+    char quoted_body[600];
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC, "deep-nesting-0001");
+    quoted(body, quoted_body, sizeof(quoted_body));
+    const struct { int depth; control_error_t expected; } nesting[] = { { 15, CONTROL_UNSIGNED }, { 16, CONTROL_MALFORMED }, { 200, CONTROL_MALFORMED } };
+    for (size_t i = 0; i < sizeof(nesting) / sizeof(nesting[0]); i++) {
+        int used = snprintf(envelope, sizeof(envelope), "{\"v\":1,\"body\":%s,\"x\":", quoted_body);
+        for (int level = 0; level < nesting[i].depth; level++) envelope[used++] = '[';
+        for (int level = 0; level < nesting[i].depth; level++) envelope[used++] = ']';
+        strcpy(envelope + used, "}");
+        CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == nesting[i].expected);
+    }
+
+    // VERSION
+    CHECK(open_text(&control, "{\"v\":2,\"body\":\"{}\"}", true, NOW_UTC, 1000, &command) == CONTROL_VERSION);
+    CHECK(open_text(&control, "{\"body\":\"{}\"}", true, NOW_UTC, 1000, &command) == CONTROL_VERSION);
+    CHECK(open_text(&control, "{\"v\":\"1\",\"body\":\"{}\"}", true, NOW_UTC, 1000, &command) == CONTROL_VERSION);
+    CHECK(!command.answer);
+
+    // NOT_PAIRED: signed, but this base holds no key
+    static control_t unpaired;
+    control_init(&unpaired, VECTOR_MAC, BASE_CONTROL);
+    CHECK(open_command(&unpaired, &key1, "restart", "not-paired-00001", 1000, &command) == CONTROL_NOT_PAIRED && !command.answer);
+
+    // KEY_GENERATION: an older or newer key, or none said
+    CHECK(open_command(&control, &key2, "restart", "generation-00001", 1000, &command) == CONTROL_KEY_GENERATION && !command.answer);
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC, "generation-00002");
+    seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    char *kid = strstr(envelope, "\"kid\":1,");
+    memmove(kid, kid + 8, strlen(kid + 8) + 1);
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_KEY_GENERATION);
+
+    // SIGNATURE: anything changed, or signed for another topic, or with another key
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC, "signature-000001");
+    seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    char *sig = strstr(envelope, "\"sig\":\"") + 7;
+    sig[5] = sig[5] == 'A' ? 'B' : 'A';
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_SIGNATURE && !command.answer);
+
+    seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    char *type = strstr(envelope, "restart");
+    memcpy(type, "rEstart", 7);
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_SIGNATURE);
+
+    // A command to the mower with the same MAC, sent on to the base
+    seal_test(&key1, MOWER_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_SIGNATURE);
+    // The base's own answer topic
+    seal_test(&key1, BASE_RESPONSES, 1, body, false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_SIGNATURE);
+    // Another key, claiming this one's generation
+    seal_test(&key2, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_SIGNATURE);
+
+    quoted(body, quoted_body, sizeof(quoted_body));
+    const char *signatures[] = { "null", "123", "\"\"", "\"_A0ToHzPaFBDehxJLJYLkpj3n_i59dwCP8E8pPXbaK\"",
+                                 "\"_A0ToHzPaFBDehxJLJYLkpj3n_i59dwCP8E8pPXbaKQQ\"", "[\"x\"]" };
+    for (size_t i = 0; i < sizeof(signatures) / sizeof(signatures[0]); i++) {
+        snprintf(envelope, sizeof(envelope), "{\"v\":1,\"kid\":1,\"body\":%s,\"sig\":%s}", quoted_body, signatures[i]);
+        CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_SIGNATURE);
+    }
+
+    // MALFORMED bodies, signed: not JSON, not an object, no type, or not a string one
+    const char *bodies[] = {
+        "not json",
+        "[]",
+        "{\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000000,\"nonce\":\"malformed-body-01\"}",
+        "{\"type\":5,\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000000,\"nonce\":\"malformed-body-02\"}",
+        "{\"type\":\"restart\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000000,\"nonce\":\"malformed-body-03\"",
+    };
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+        seal_test(&key1, BASE_CONTROL, 1, bodies[i], false, envelope, sizeof(envelope));
+        CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_MALFORMED && !command.answer);
+    }
+
+    // WRONG_DEVICE: another base's, or none named. The type is read, for the log.
+    const char *macs[] = { "aa-bb-cc-dd-ee-00", "AA-BB-CC-DD-EE-FF", "aa:bb:cc:dd:ee:ff", "aa-bb-cc-dd-ee-ff ", "" };
+    for (size_t i = 0; i < sizeof(macs) / sizeof(macs[0]); i++) {
+        command_body(body, sizeof(body), "restart", macs[i], NOW_UTC, "wrong-device-0001");
+        seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+        CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_WRONG_DEVICE && !command.answer);
+        CHECK(strcmp(command.type, "restart") == 0);
+    }
+    seal_test(&key1, BASE_CONTROL, 1, "{\"type\":\"restart\",\"ts\":1794100000000,\"nonce\":\"wrong-device-0002\"}", false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_WRONG_DEVICE);
+    seal_test(&key1, BASE_CONTROL, 1, "{\"type\":\"restart\",\"mac\":7,\"ts\":1794100000000,\"nonce\":\"wrong-device-0003\"}", false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_WRONG_DEVICE);
+
+    // UNSIGNED: a base takes nothing unsigned, and says nothing back, even to a stop
+    const char *unsigned_types[] = { "restart", "stop", "live" };
+    for (size_t i = 0; i < sizeof(unsigned_types) / sizeof(unsigned_types[0]); i++) {
+        command_body(body, sizeof(body), unsigned_types[i], VECTOR_MAC, NOW_UTC, "unsigned-000001");
+        quoted(body, quoted_body, sizeof(quoted_body));
+        snprintf(envelope, sizeof(envelope), "{\"v\":1,\"body\":%s}", quoted_body);
+        CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_UNSIGNED && !command.answer);
+        CHECK(open_text(&unpaired, envelope, true, NOW_UTC, 1000, &command) == CONTROL_UNSIGNED && !command.answer);
+    }
+    command_body(body, sizeof(body), "restart", "aa-bb-cc-dd-ee-00", NOW_UTC, "unsigned-000002");
+    quoted(body, quoted_body, sizeof(quoted_body));
+    snprintf(envelope, sizeof(envelope), "{\"v\":1,\"body\":%s}", quoted_body);
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_WRONG_DEVICE);
+
+    // CLOCK_UNSYNCED: no time from the GPS module, answered, as the portal signed it
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC, "no-clock-0000001");
+    seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, false, 0, 1000, &command) == CONTROL_CLOCK_UNSYNCED);
+    CHECK(command.answer && strcmp(command.nonce, "no-clock-0000001") == 0 && command.have_ts && command.ts == NOW_UTC);
+    // Not remembered: the same one goes through once there is a time
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1100, &command) == CONTROL_OK);
+    // Without a time of its own or a nonce to answer to, it is not answered
+    seal_test(&key1, BASE_CONTROL, 1, "{\"type\":\"restart\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"nonce\":\"no-clock-000002\"}", false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, false, 0, 1000, &command) == CONTROL_CLOCK_UNSYNCED && !command.answer);
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC, "short");
+    seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, false, 0, 1000, &command) == CONTROL_CLOCK_UNSYNCED && !command.answer);
+
+    // STALE: more than 3 s from the module's time, either way, answered with the base's time
+    const struct { long long ts; control_error_t expected; } times[] = {
+        { NOW_UTC - 3001, CONTROL_STALE },
+        { NOW_UTC + 3001, CONTROL_STALE },
+        { NOW_UTC - 3000, CONTROL_OK },
+        { NOW_UTC + 3000, CONTROL_OK },
+        { NOW_UTC - 86400000LL, CONTROL_STALE },
+        { 0, CONTROL_STALE },
+    };
+    for (size_t i = 0; i < sizeof(times) / sizeof(times[0]); i++) {
+        char nonce[32];
+        snprintf(nonce, sizeof(nonce), "stale-check-%04d", (int)i);
+        command_body(body, sizeof(body), "restart", VECTOR_MAC, times[i].ts, nonce);
+        seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+        CHECK(open_text(&control, envelope, true, NOW_UTC, 2000, &command) == times[i].expected);
+        CHECK(command.answer);
+    }
+    const char *bad_times[] = { "\"1794100000000\"", "null", "1e400", "1794100000000.5e3" };
+    for (size_t i = 0; i < sizeof(bad_times) / sizeof(bad_times[0]); i++) {
+        snprintf(body, sizeof(body), "{\"type\":\"restart\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":%s,\"nonce\":\"stale-time-%05d\"}", bad_times[i], (int)i);
+        seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+        CHECK(open_text(&control, envelope, true, NOW_UTC, 2000, &command) == CONTROL_STALE && command.answer);
+    }
+    seal_test(&key1, BASE_CONTROL, 1, "{\"type\":\"restart\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"nonce\":\"stale-no-time-01\"}", false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 2000, &command) == CONTROL_STALE && command.answer);
+    // No nonce to answer to
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC - 10000, "x");
+    seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 2000, &command) == CONTROL_STALE && !command.answer);
+
+    // Nonces: 16 to 64 of [A-Za-z0-9_-], anything else MALFORMED, and not answered
+    const struct { const char *nonce; control_error_t expected; } nonces[] = {
+        { "0123456789abcdef", CONTROL_OK },
+        { "0123456789ABCDEF0123456789abcdef0123456789-_0123456789abcdefghij", CONTROL_OK },
+        { "0123456789abcde", CONTROL_MALFORMED },
+        { "0123456789ABCDEF0123456789abcdef0123456789-_0123456789abcdefghijk", CONTROL_MALFORMED },
+        { "0123456789 abcdef", CONTROL_MALFORMED },
+        { "0123456789+abcdef", CONTROL_MALFORMED },
+        { "0123456789/abcdef", CONTROL_MALFORMED },
+        { "0123456789=abcdef", CONTROL_MALFORMED },
+    };
+    for (size_t i = 0; i < sizeof(nonces) / sizeof(nonces[0]); i++) {
+        CHECK(open_command(&control, &key1, "restart", nonces[i].nonce, 3000, &command) == nonces[i].expected);
+        CHECK(command.answer == (nonces[i].expected == CONTROL_OK));
+    }
+    seal_test(&key1, BASE_CONTROL, 1, "{\"type\":\"restart\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000000,\"nonce\":12345678901234567}", false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 3000, &command) == CONTROL_MALFORMED && !command.answer);
+    seal_test(&key1, BASE_CONTROL, 1, "{\"type\":\"restart\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000000}", false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 3000, &command) == CONTROL_MALFORMED && !command.answer);
+
+    // REPLAY: a nonce seen in the last 6 s, by the board's own steady clock. Not answered.
+    static control_t fresh;
+    control_init(&fresh, VECTOR_MAC, BASE_CONTROL);
+    control_set_key(&fresh, &key1);
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC, "replay-check-0001");
+    seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    CHECK(open_text(&fresh, envelope, true, NOW_UTC, 10000, &command) == CONTROL_OK);
+    CHECK(open_text(&fresh, envelope, true, NOW_UTC + 100, 10100, &command) == CONTROL_REPLAY && !command.answer);
+    CHECK(open_text(&fresh, envelope, true, NOW_UTC + 2000, 10000 + CONTROL_NONCE_TTL_MS - 1, &command) == CONTROL_REPLAY);
+    // By the time it is forgotten the message is too old anyway; here the module's time is held back to show it
+    CHECK(open_text(&fresh, envelope, true, NOW_UTC, 10000 + CONTROL_NONCE_TTL_MS, &command) == CONTROL_OK);
+    CHECK(open_text(&fresh, envelope, true, NOW_UTC + CONTROL_NONCE_TTL_MS, 10000 + 2 * CONTROL_NONCE_TTL_MS, &command) == CONTROL_STALE);
+    // The same nonce in another message is a replay too
+    CHECK(open_command(&fresh, &key1, "bands_on", "replay-check-0001", 16100, &command) == CONTROL_REPLAY);
+
+    // The last CONTROL_NONCE_SLOTS nonces are all remembered, however fast they come
+    control_init(&fresh, VECTOR_MAC, BASE_CONTROL);
+    control_set_key(&fresh, &key1);
+    for (int i = 0; i < CONTROL_NONCE_SLOTS + 8; i++) {
+        char nonce[32];
+        snprintf(nonce, sizeof(nonce), "replay-slot-%04d", i);
+        CHECK(open_command(&fresh, &key1, "restart", nonce, 20000 + (uint32_t)i, &command) == CONTROL_OK);
+    }
+    for (int i = 8; i < CONTROL_NONCE_SLOTS + 8; i++) {
+        char nonce[32];
+        snprintf(nonce, sizeof(nonce), "replay-slot-%04d", i);
+        CHECK(open_command(&fresh, &key1, "restart", nonce, 20100, &command) == CONTROL_REPLAY);
+    }
+
+    // Forgetting the key, or a new one
+    control_set_key(&control, NULL);
+    CHECK(open_command(&control, &key1, "restart", "forgotten-key-001", 30000, &command) == CONTROL_NOT_PAIRED);
+    control_set_key(&control, &key2);
+    CHECK(open_command(&control, &key1, "restart", "rekeyed-00000001", 30000, &command) == CONTROL_KEY_GENERATION);
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC, "rekeyed-00000002");
+    seal_test(&key1, BASE_CONTROL, 2, body, false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 30000, &command) == CONTROL_SIGNATURE);
+    CHECK(open_command(&control, &key2, "restart", "rekeyed-00000003", 30000, &command) == CONTROL_OK);
+    control_key_t not_paired = key1;
+    not_paired.paired = false;
+    control_set_key(&control, &not_paired);
+    CHECK(!control.key.paired && control.key.generation == 0);
+
+    // Member names written with escapes are the names they spell, and the envelope's members may come in any order
+    control_set_key(&control, &key1);
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC, "escaped-names-01");
+    char signature[CONTROL_SIGNATURE_CHARS + 1];
+    CHECK(control_sign(key1.key, BASE_CONTROL, body, strlen(body), signature));
+    quoted(body, quoted_body, sizeof(quoted_body));
+    snprintf(envelope, sizeof(envelope), " { \"sig\" : \"%s\" ,\n \"\\u0062ody\": %s, \"kid\":1.0, \"v\":1 }\r\n", signature, quoted_body);
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 40000, &command) == CONTROL_OK && command.action == CONTROL_ACTION_RESTART);
+}
+
+// The answers a base sends back, read as the portal reads them: with the key, for the responses topic
+static void test_control_answers(void)
+{
+    control_key_t key1 = key_from(KEY1_CODE);
+    static control_t control;
+    control_init(&control, VECTOR_MAC, BASE_CONTROL);
+    control_set_key(&control, &key1);
+    static control_t portal;
+    control_init(&portal, VECTOR_MAC, BASE_RESPONSES);
+    control_set_key(&portal, &key1);
+
+    control_command_t command;
+    control_command_t read;
+    uint8_t random[CONTROL_NONCE_RANDOM_BYTES] = { 0 };
+    char answer[1024];
+    char expected[600];
+
+    // restart, done
+    CHECK(open_command(&control, &key1, "restart", "answer-restart-01", 1000, &command) == CONTROL_OK);
+    int length = control_answer(&control, BASE_RESPONSES, &command, true, NULL, true, NOW_UTC + 20, random, answer, sizeof(answer));
+    CHECK(length > 0 && (size_t)length == strlen(answer));
+    const char *start = "{\"v\":1,\"kid\":1,\"body\":\"{\\\"type\\\":\\\"responses\\\",";
+    CHECK(strncmp(answer, start, strlen(start)) == 0);
+    CHECK(strstr(answer, "\",\"sig\":\"") != NULL && strcmp(answer + length - 2, "\"}") == 0);
+    CHECK(open_text(&portal, answer, true, NOW_UTC + 20, 1000, &read) == CONTROL_OK);
+    CHECK(strcmp(portal.body, "{\"type\":\"responses\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000020,"
+                              "\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"re\":\"answer-restart-01\",\"ok\":true}") == 0);
+    // Signed for responses, so it means nothing sent back on control
+    CHECK(open_text(&control, answer, true, NOW_UTC + 20, 1000, &read) == CONTROL_SIGNATURE);
+
+    // Each answer has a nonce of its own, from the randomness it is given
+    char nonce[32];
+    random[0] = 1 << 2;
+    CHECK(control_base64url(random, sizeof(random), nonce, sizeof(nonce)) == 22 && strcmp(nonce, "BAAAAAAAAAAAAAAAAAAAAA") == 0);
+
+    // bands_on refused, the module busy
+    CHECK(open_command(&control, &key1, "bands_on", "answer-bands-on-1", 1000, &command) == CONTROL_OK);
+    length = control_answer(&control, BASE_RESPONSES, &command, false, "BUSY", true, NOW_UTC, random, answer, sizeof(answer));
+    CHECK(length > 0 && open_text(&portal, answer, true, NOW_UTC, 1000, &read) == CONTROL_OK);
+    CHECK(strcmp(portal.body, "{\"type\":\"responses\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000000,"
+                              "\"nonce\":\"BAAAAAAAAAAAAAAAAAAAAA\",\"re\":\"answer-bands-on-1\",\"ok\":false,\"error\":\"BUSY\"}") == 0);
+
+    // A type the base does not know
+    random[0] = 2 << 2;
+    CHECK(open_command(&control, &key1, "set_wifi", "answer-unknown-01", 1000, &command) == CONTROL_OK);
+    length = control_answer(&control, BASE_RESPONSES, &command, false, "UNKNOWN_TYPE", true, NOW_UTC, random, answer, sizeof(answer));
+    CHECK(length > 0 && open_text(&portal, answer, true, NOW_UTC, 1000, &read) == CONTROL_OK);
+    CHECK(strstr(portal.body, "\"re\":\"answer-unknown-01\",\"ok\":false,\"error\":\"UNKNOWN_TYPE\"}") != NULL);
+
+    // No time from the module: the answer carries the command's own, which the portal signed moments ago, so it still
+    // gets there
+    random[0] = 3 << 2;
+    char body[300];
+    char envelope[700];
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC - 400, "answer-no-clock-1");
+    seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, false, 0, 1000, &command) == CONTROL_CLOCK_UNSYNCED && command.answer);
+    length = control_answer(&control, BASE_RESPONSES, &command, false, control_error_name(command.error), false, 0, random, answer, sizeof(answer));
+    CHECK(length > 0 && open_text(&portal, answer, true, NOW_UTC, 1000, &read) == CONTROL_OK);
+    snprintf(expected, sizeof(expected), "{\"type\":\"responses\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":%lld,\"nonce\":\"DAAAAAAAAAAAAAAAAAAAAA\","
+             "\"re\":\"answer-no-clock-1\",\"ok\":false,\"error\":\"CLOCK_UNSYNCED\"}", NOW_UTC - 400);
+    CHECK(strcmp(portal.body, expected) == 0);
+
+    // STALE: with the base's own time, which is what the portal can check
+    random[0] = 4 << 2;
+    command_body(body, sizeof(body), "restart", VECTOR_MAC, NOW_UTC - 60000, "answer-stale-0001");
+    seal_test(&key1, BASE_CONTROL, 1, body, false, envelope, sizeof(envelope));
+    CHECK(open_text(&control, envelope, true, NOW_UTC, 1000, &command) == CONTROL_STALE && command.answer);
+    length = control_answer(&control, BASE_RESPONSES, &command, false, "STALE", true, NOW_UTC, random, answer, sizeof(answer));
+    CHECK(length > 0 && open_text(&portal, answer, true, NOW_UTC, 1000, &read) == CONTROL_OK);
+    CHECK(strstr(portal.body, "\"ts\":1794100000000,") != NULL && strstr(portal.body, "\"error\":\"STALE\"}") != NULL);
+
+    // Nothing to answer: no nonce, no time at all, no key, or no room
+    control_command_t nothing = { 0 };
+    CHECK(control_answer(&control, BASE_RESPONSES, &nothing, true, NULL, true, NOW_UTC, random, answer, sizeof(answer)) == -1);
+    command.have_ts = false;
+    CHECK(control_answer(&control, BASE_RESPONSES, &command, false, "CLOCK_UNSYNCED", false, 0, random, answer, sizeof(answer)) == -1);
+    command.have_ts = true;
+    static control_t unpaired;
+    control_init(&unpaired, VECTOR_MAC, BASE_CONTROL);
+    CHECK(control_answer(&unpaired, BASE_RESPONSES, &command, true, NULL, true, NOW_UTC, random, answer, sizeof(answer)) == -1);
+    CHECK(control_answer(&control, BASE_RESPONSES, &command, true, NULL, true, NOW_UTC, random, answer, 200) == -1);
+
+    // The answer to update_firmware on cmd, signed once paired, with its id
+    random[0] = 5 << 2;
+    length = control_cmd_answer(&control, BASE_RESPONSES, "job \"7\"", false, "a check is already running", true, NOW_UTC, random, answer, sizeof(answer));
+    CHECK(length > 0 && open_text(&portal, answer, true, NOW_UTC, 1000, &read) == CONTROL_OK);
+    CHECK(strcmp(portal.body, "{\"type\":\"responses\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000000,\"nonce\":\"FAAAAAAAAAAAAAAAAAAAAA\","
+                              "\"id\":\"job \\\"7\\\"\",\"ok\":false,\"error\":\"a check is already running\"}") == 0);
+    random[0] = 6 << 2;
+    length = control_cmd_answer(&control, BASE_RESPONSES, NULL, true, NULL, true, NOW_UTC, random, answer, sizeof(answer));
+    CHECK(length > 0 && open_text(&portal, answer, true, NOW_UTC, 1000, &read) == CONTROL_OK);
+    CHECK(strcmp(portal.body, "{\"type\":\"responses\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"ts\":1794100000000,\"nonce\":\"GAAAAAAAAAAAAAAAAAAAAA\",\"ok\":true}") == 0);
+    // That command has no time of its own, so without the module's the answer says 0, which the portal refuses
+    random[0] = 7 << 2;
+    length = control_cmd_answer(&control, BASE_RESPONSES, "job-8", true, NULL, false, 0, random, answer, sizeof(answer));
+    CHECK(length > 0 && open_text(&portal, answer, true, NOW_UTC, 1000, &read) == CONTROL_STALE);
+    CHECK(strstr(portal.body, "\"ts\":0,") != NULL);
+    // Unpaired, the link sends its plain answer as before
+    CHECK(control_cmd_answer(&unpaired, BASE_RESPONSES, "job-9", true, NULL, true, NOW_UTC, random, answer, sizeof(answer)) == -1);
+}
+
+// --- Time from the GPS module ----------------------------------------------------------------------
+
+static void make_pvt(uint8_t pvt[92], int year, int month, int day, int hour, int minute, int second, int32_t nano, uint8_t valid)
+{
+    memset(pvt, 0, 92);
+    pvt[4] = (uint8_t)year;
+    pvt[5] = (uint8_t)(year >> 8);
+    pvt[6] = (uint8_t)month;
+    pvt[7] = (uint8_t)day;
+    pvt[8] = (uint8_t)hour;
+    pvt[9] = (uint8_t)minute;
+    pvt[10] = (uint8_t)second;
+    pvt[11] = valid;
+    put_le32(pvt + 16, nano);
+    pvt[20] = 5;        // Time only, as a base in base mode reports
+    pvt[21] = 0x01;
+    pvt[23] = 20;
+}
+
+static void test_gnss_clock(void)
+{
+    const int64_t NOON = 1797249600000LL;   // 2026-12-14 12:00:00 UTC
+
+    CHECK(gnss_clock_utc_ms(1970, 1, 1, 0, 0, 0, 0) == 0);
+    CHECK(gnss_clock_utc_ms(2026, 12, 14, 12, 0, 0, 0) == NOON);
+    CHECK(gnss_clock_utc_ms(2000, 2, 29, 0, 0, 0, 0) == 951782400000LL);
+    CHECK(gnss_clock_utc_ms(2024, 2, 29, 23, 59, 59, 999999999) == 1709251199999LL);
+    // A leap second is the next minute's first
+    CHECK(gnss_clock_utc_ms(2016, 12, 31, 23, 59, 60, 0) == 1483228800000LL);
+    // nano corrects the rounded second, either way
+    CHECK(gnss_clock_utc_ms(2026, 12, 14, 12, 0, 1, -250000000) == NOON + 750);
+    CHECK(gnss_clock_utc_ms(2026, 12, 14, 12, 0, 0, 250000000) == NOON + 250);
+
+    // Not real times
+    CHECK(gnss_clock_utc_ms(2026, 2, 29, 0, 0, 0, 0) == -1);
+    CHECK(gnss_clock_utc_ms(2100, 2, 29, 0, 0, 0, 0) == -1);
+    CHECK(gnss_clock_utc_ms(2026, 4, 31, 0, 0, 0, 0) == -1);
+    CHECK(gnss_clock_utc_ms(2026, 0, 1, 0, 0, 0, 0) == -1);
+    CHECK(gnss_clock_utc_ms(2026, 13, 1, 0, 0, 0, 0) == -1);
+    CHECK(gnss_clock_utc_ms(2026, 1, 0, 0, 0, 0, 0) == -1);
+    CHECK(gnss_clock_utc_ms(2026, 1, 1, 24, 0, 0, 0) == -1);
+    CHECK(gnss_clock_utc_ms(2026, 1, 1, 0, 60, 0, 0) == -1);
+    CHECK(gnss_clock_utc_ms(2026, 1, 1, 0, 0, 61, 0) == -1);
+    CHECK(gnss_clock_utc_ms(1969, 12, 31, 0, 0, 0, 0) == -1);
+    CHECK(gnss_clock_utc_ms(2026, 1, 1, 0, 0, 0, 1000000001) == -1);
+
+    // From NAV-PVT, only with the date and the time valid and fully resolved
+    gnss_clock_t clock = { 0 };
+    uint8_t pvt[92];
+    int64_t utc = 0;
+    CHECK(!gnss_clock_now(&clock, 1000, &utc));
+    const uint8_t partly[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x0B };
+    for (size_t i = 0; i < sizeof(partly); i++) {
+        make_pvt(pvt, 2026, 12, 14, 12, 0, 0, 0, partly[i]);
+        CHECK(!gnss_clock_on_pvt(&clock, pvt, sizeof(pvt), 1000));
+        CHECK(!clock.have && !gnss_clock_now(&clock, 1000, &utc));
+    }
+    make_pvt(pvt, 2026, 12, 14, 12, 0, 0, 0, 0x07);
+    CHECK(!gnss_clock_on_pvt(&clock, pvt, 91, 1000));
+    // validMag makes no difference
+    make_pvt(pvt, 2026, 12, 14, 12, 0, 0, 0, 0x0F);
+    CHECK(gnss_clock_on_pvt(&clock, pvt, sizeof(pvt), 1000));
+    CHECK(gnss_clock_now(&clock, 1000, &utc) && utc == NOON);
+    CHECK(gnss_clock_now(&clock, 6000, &utc) && utc == NOON + 5000);
+    // Read on another task a moment before it arrived, by that task's clock
+    CHECK(gnss_clock_now(&clock, 995, &utc) && utc == NOON);
+    // Trusted for 10 minutes after the last one
+    CHECK(gnss_clock_now(&clock, 1000 + GNSS_CLOCK_TRUST_MS - 1, &utc) && utc == NOON + GNSS_CLOCK_TRUST_MS - 1);
+    CHECK(!gnss_clock_now(&clock, 1000 + GNSS_CLOCK_TRUST_MS, &utc));
+
+    // A date the module calls valid but is not, is not taken, and leaves the last time as it was
+    make_pvt(pvt, 2026, 2, 30, 12, 0, 0, 0, 0x07);
+    CHECK(!gnss_clock_on_pvt(&clock, pvt, sizeof(pvt), 2000));
+    CHECK(clock.at_ms == 1000 && clock.utc_ms == NOON);
+
+    // Each new one starts the 10 minutes again
+    make_pvt(pvt, 2026, 12, 14, 12, 5, 0, 0, 0x07);
+    CHECK(gnss_clock_on_pvt(&clock, pvt, sizeof(pvt), 301000));
+    CHECK(gnss_clock_now(&clock, 301000 + GNSS_CLOCK_TRUST_MS - 1, &utc) && utc == NOON + 300000 + GNSS_CLOCK_TRUST_MS - 1);
+
+    // Forgotten once 10 minutes old, which the base checks every tick, so the steady clock wrapping after 49 days
+    // cannot make an old time look new
+    gnss_clock_expire(&clock, 301000 + GNSS_CLOCK_TRUST_MS - 1);
+    CHECK(clock.have);
+    gnss_clock_expire(&clock, 301000 + GNSS_CLOCK_TRUST_MS);
+    CHECK(!clock.have);
+    CHECK(!gnss_clock_now(&clock, 301000, &utc));
+
+    // Across the steady clock's wrap
+    CHECK(gnss_clock_on_pvt(&clock, pvt, sizeof(pvt), 0xFFFFF000u));
+    CHECK(gnss_clock_now(&clock, 0x00000FFFu, &utc) && utc == NOON + 300000 + 0x1FFF);
+
+    // The base takes it from the NAV-PVT it polls, not from the standalone NAV2-PVT, and forgets it 10 minutes after
+    // the module last gave one
+    static base_station_t base;
+    base_hal_t hal = { .serial_write = no_write, .serial_set_baud = no_baud, .network_ready = no_network };
+    base_caster_settings_t settings = { .port = 2101 };
+    base_mode_t mode = { .kind = BASE_MODE_SURVEY, .survey_accuracy_mm = 3000, .survey_seconds = 60 };
+    base_init(&base, &hal, &settings, &mode, 0);
+    base_tick(&base, 1000);
+    make_pvt(pvt, 2026, 12, 14, 12, 0, 0, 0, 0x07);
+    feed_message(&base, UBX_CLASS_NAV2, UBX_NAV_PVT, pvt, sizeof(pvt));
+    CHECK(!base.clock.have);
+    feed_ubx(&base, UBX_NAV_PVT, pvt, sizeof(pvt));
+    CHECK(gnss_clock_now(&base.clock, 1500, &utc) && utc == NOON + 500);
+    // One without a resolved time does not replace it
+    base_tick(&base, 2000);
+    make_pvt(pvt, 2026, 12, 14, 12, 0, 1, 0, 0x03);
+    feed_ubx(&base, UBX_NAV_PVT, pvt, sizeof(pvt));
+    CHECK(base.clock.at_ms == 1000);
+    base_tick(&base, 1000 + GNSS_CLOCK_TRUST_MS - 1);
+    CHECK(base.clock.have);
+    base_tick(&base, 1000 + GNSS_CLOCK_TRUST_MS);
+    CHECK(!base.clock.have);
+}
+
 int main(void)
 {
+    test_sha256();
+    test_signing_vectors();
+    test_control_checks();
+    test_control_answers();
+    test_gnss_clock();
     test_fixed_position();
     test_stream();
     test_caster_protocol();

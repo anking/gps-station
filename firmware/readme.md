@@ -43,9 +43,15 @@ pio device monitor
 3. Fill in your WiFi network, the backup caster details and a password for the page, then save. The board restarts and joins your network.
 4. Open `http://gps-base.local`. If that name does not work on your device, find its address in your router's device list under `gps-base`, or in the serial monitor. Sign in on the page with the page password. A browser stays signed in for 30 days, and a new password signs every browser out. Scripts can still send the password with HTTP Basic, under any user name.
 
-The board answers to `gps-base.local` by mDNS, on your network and on the setup network, and offers its page as a web service, so it can be found whatever address the router gives it. Windows 10 and later, macOS, iOS, Linux with Avahi and Android 12 and later look these names up. A second base on the same network becomes `gps-base-2.local`, and the page shows which name it has. A fixed address on the router still helps devices that cannot look `.local` names up.
+The board answers to `gps-base.local` by mDNS, on your network and on the setup network, and offers its page as a web service (`_http._tcp` on port 80, with TXT `kind=base` and `id=` its MAC as in its MQTT topics, such as `aa-bb-cc-dd-ee-ff`), so it can be found whatever address the router gives it. Windows 10 and later, macOS, iOS, Linux with Avahi and Android 12 and later look these names up. A second base on the same network becomes `gps-base-2.local`, and the page shows which name it has. A fixed address on the router still helps devices that cannot look `.local` names up.
 
-If it cannot join your network for 2 minutes, the setup network comes back as well, so a changed router cannot lock it out. Holding the BOOT button for 5 seconds erases all settings.
+If it cannot join your network for 2 minutes, the setup network comes back as well, so a changed router cannot lock it out. Holding the BOOT button for 5 seconds erases all settings, the portal key included.
+
+**Who is this:** `GET /api/hello` answers without the password, even before setup, so the Rider app can find bases on the home network and tell them from mowers before it opens a page:
+
+```json
+{"kind":"base","id":"aa-bb-cc-dd-ee-ff","name":"GPS base station","version":"1.10.0"}
+```
 
 ## Using it
 
@@ -60,7 +66,7 @@ The page shows what it is doing, and in plain words what is wrong if anything is
   - a map to put the base on: tap where the antenna is, or drag the red pin. The blue dot is where the satellites put the antenna, and the page says how far apart the two are. Setting a position over 50 m from it asks first, see [Checking the base's own position](#checking-the-bases-own-position);
   - **Use the current position** copies where the module is now, to the full precision it reports, and **Use the current height** copies just its height;
   - the height can be given above sea level instead, and is turned into the height above the ellipsoid the module needs.
-- **Settings** and **Maintenance:** WiFi, the backup caster, monitoring, updates, installing a firmware file and restarting.
+- **Settings** and **Maintenance:** WiFi, the backup caster, monitoring, the portal key, updates, installing a firmware file and restarting. See [Commands from the portal](#commands-from-the-portal).
 
 **Survey or fixed position:** corrections make a rover precise *relative to the base*, so the rover's position is only as right and as repeatable as the base's.
 
@@ -124,6 +130,19 @@ To publish a new version, raise `PROJECT_VER` in [CMakeLists.txt](./CMakeLists.t
 
 **By hand:** the page also accepts a `firmware.bin` directly, so a board can be updated without the service.
 
+### Commands from the portal
+
+Since 1.10.0 the portal can tell a base to **restart**, or to **turn its second band on**, as the buttons on its own page do. Nothing else: its WiFi, passwords, caster, broker and position are changed only on its own page, on the home network, since a mistake there made from away would leave it unreachable.
+
+The broker has no login, so anyone could send a base a command. These are signed instead, with a key the portal and the base share, the same way as the mower's: see the [control protocol](https://github.com/anking/aximetric/blob/main/rider/docs/control-protocol.md) in the aximetric repository, under **Base stations**.
+
+- **Pairing:** pair the base on the portal, which shows a pairing code once, `rider-key:v1:<generation>:<key>`. Paste it under **Settings**, **Portal key**. The page then says "Paired, key generation N, fingerprint ...", and the portal shows the same fingerprint, the first 16 hex digits of the key's SHA-256, once the base reports it in `info` as `key_fingerprint`. The key is kept in flash with the other settings. It never goes back to the page or the portal, and is never logged. A new code replaces the key, and **Forget the key** removes it.
+- **Topics:** commands come on `bases/<mac>/control`, and the answers go on `bases/<mac>/responses`. A retained message on `control` is ignored and cleared, as on `cmd`.
+- **Checks:** a command is acted on only when it is signed with the key the base holds and its generation, is for this base's MAC, is within 3 seconds of the base's time, and its nonce has not been seen in the last 6 seconds. Unsigned commands, and anything that fails a check up to the signature, are dropped without an answer, so a stranger cannot make the base talk. A command that is too old or too new is answered `STALE`.
+- **Time:** the board has no clock, so it takes UTC from the GPS module, from the NAV-PVT it already polls each second, and only when the module says the date and time are valid and fully resolved. It trusts that time for 10 minutes after the last one. Without it, every command is answered `CLOCK_UNSYNCED`. A module that gives no time gives no corrections either.
+- **Answers:** `ok`, or an error: `BUSY` when the second band cannot be asked for now (the module starting, or already being changed), `UNKNOWN_TYPE` for anything but `restart` and `bands_on`. A restart is answered first, and happens about a second later.
+- **Once paired, the base signs all its answers,** the one to `cmd`'s `update_firmware` too, with its `id` as before, since the portal then takes nothing unsigned from it. Unpaired, that answer stays plain JSON. `status`, `info` and `telemetry` stay plain either way.
+
 ## How it treats the caster
 
 Public casters count failed connections per IP and ban the address, so the firmware is careful with them:
@@ -147,6 +166,7 @@ The simulator cannot check real radio, UART timing or WiFi. Before relying on th
 7. Upload a build with a higher version, make it active, and press **Check for update** on the page. The board should install it, restart, and report the new version. Corrections should come back by themselves.
 8. Do the same with a build that crashes at start (add `abort();` to the top of `app_main`). The board should come back on the version before it, and report that it will not install that one again. **Keep USB access to the board for this test.**
 9. On the Overview, **Checked** should say the position looks right, by the module's own fix. If it says by the residuals instead, the module has no secondary output, and the direction the check gives is not yet proven on hardware.
+10. Pair the base on the portal and paste its code under **Settings**, **Portal key**. The two fingerprints should match. **Restart** from the portal should answer and restart the board, and after a minute or so, once the module has the time again, take commands again.
 
 ## Development
 
@@ -159,6 +179,6 @@ make -C host test    # unit tests
 make -C host e2e     # end-to-end scenarios, Linux only
 ```
 
-These run under AddressSanitizer and exercise the same C code as the firmware, apart from the serial port, the web UI, and the MQTT and update code, which only runs on the board.
+These run under AddressSanitizer and exercise the same C code as the firmware, apart from the serial port, the web UI, and the MQTT and update code, which only runs on the board. That includes checking the portal's commands ([control.c](./src/core/control.c)), which the unit tests hold to the protocol's shared signing vectors, and the time from the module ([gnss_clock.c](./src/core/gnss_clock.c)). On the board SHA-256 and HMAC are mbedtls's; the PC has no mbedtls, so the tests use a small one of their own ([host/crypto_host.c](./host/crypto_host.c)), checked against the standards' own examples.
 
 On newer kernels AddressSanitizer can crash at random at startup, printing only `AddressSanitizer:DEADLYSIGNAL`, because of how widely addresses are randomised. Run them with randomisation off: `setarch $(uname -m) -R make -C host e2e`. In Docker that also needs `--security-opt seccomp=unconfined`.

@@ -576,6 +576,7 @@ static void on_ubx(void *ctx, uint8_t cls, uint8_t id, const uint8_t *payload, u
 
     if (id == UBX_NAV_PVT && length == 92) {
         base->fix_type = payload[20];
+        gnss_clock_on_pvt(&base->clock, payload, length, base->now_ms);
         base->satellites = payload[23];
         if (base->phase == PHASE_SETTLE) settle_on_fix(base, payload);
     } else if (id == UBX_NAV_HPPOSLLH && length == 36) {
@@ -914,6 +915,7 @@ void base_tick(base_station_t *base, uint32_t now_ms)
     base->now_ms = now_ms;
 
     direct_server_poll(&base->direct, now_ms);
+    gnss_clock_expire(&base->clock, now_ms);
 
     if (base->mode_change_pending) {
         base->mode_change_pending = false;

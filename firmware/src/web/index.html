@@ -295,7 +295,7 @@ body.signed-out nav, body.signed-out #pill, body.signed-out main { display: none
     </div>
   </section>
 
-  <section id="page-settings" hidden>
+  <section id="page-settings" hidden class="stack">
     <form id="settingsForm" class="card">
       <fieldset>
         <legend>WiFi</legend>
@@ -324,6 +324,17 @@ body.signed-out nav, body.signed-out #pill, body.signed-out main { display: none
       </fieldset>
       <button class="primary">Save and restart</button>
       <p class="note" id="settingsNote"></p>
+    </form>
+    <form id="portalKeyForm" class="card" autocomplete="off">
+      <h2>Portal key</h2>
+      <p class="hint" style="margin:0 0 10px">With the key from the Rider portal, the portal can restart this base and turn its second band on. Nothing else: WiFi, passwords, the caster and the position are changed only here.</p>
+      <div id="portalKeyState">-</div>
+      <label style="margin-top:12px">Pairing code from the portal<input type="text" name="code" class="mono" placeholder="rider-key:v1:..." spellcheck="false" autocapitalize="off" autocomplete="off"></label>
+      <div class="buttons">
+        <button class="primary">Pair</button>
+        <button type="button" id="forgetKey" hidden>Forget the key</button>
+      </div>
+      <p class="note" id="portalKeyNote"></p>
     </form>
   </section>
 
@@ -1113,7 +1124,36 @@ fetch('/api/settings').then(r => r.json()).then(s => {
     form.ui_password.required = true;
     form.ui_password.placeholder = 'Required';
   }
+  showPortalKey(s.portal_key);
 }).catch(() => {});
+
+// --- Portal key ------------------------------------------------------------------------------------
+
+// The key itself never comes back from the board, only which one it is
+function showPortalKey(key) {
+  show('portalKeyState', key
+    ? `Paired, key generation ${key.generation}, fingerprint ${key.fingerprint}. The portal shows the same fingerprint when it holds the same key.`
+    : 'Not paired. Pair this base on the portal, and paste the code it shows here. It shows it only once.');
+  $('forgetKey').hidden = !key;
+  $('portalKeyForm').code.placeholder = key ? 'A new code replaces this key' : 'rider-key:v1:...';
+}
+
+const loadPortalKey = () => fetch('/api/settings').then(r => r.json()).then(s => showPortalKey(s.portal_key)).catch(() => {});
+
+$('portalKeyForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const field = event.target.code;
+  const code = field.value.trim();
+  if (!code) return show('portalKeyNote', 'Paste the pairing code from the portal first.');
+  if (await post('/api/portal-key', new URLSearchParams({ code }).toString(), 'portalKeyNote')) field.value = '';
+  loadPortalKey();
+});
+
+$('forgetKey').addEventListener('click', async () => {
+  if (!confirm('Forget the portal key? The portal can then no longer restart this base or turn its second band on, until it is paired again.')) return;
+  await post('/api/portal-key/forget', null, 'portalKeyNote');
+  loadPortalKey();
+});
 
 // --- Maintenance -----------------------------------------------------------------------------------
 

@@ -74,7 +74,8 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
 }
 
 // Answers to gps-base.local on both networks, so the page and rovers can find the board whatever address the router
-// hands out. A second base on the same network is renamed by mDNS, to gps-base-2.local and so on.
+// hands out. A second base on the same network is renamed by mDNS, to gps-base-2.local and so on. The page's service
+// says what it is and which one, so the Rider app can tell bases apart, and from mowers, before it signs in.
 static void start_mdns(void)
 {
     esp_err_t result = mdns_init();
@@ -84,8 +85,19 @@ static void start_mdns(void)
     }
     mdns_hostname_set(HOSTNAME);
     mdns_instance_name_set("GPS base station");
-    mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
+
+    char id[18];
+    net_device_id(id, sizeof(id));
+    mdns_txt_item_t txt[] = { { "id", id }, { "kind", "base" } };   // Copied by mdns
+    mdns_service_add(NULL, "_http", "_tcp", 80, txt, sizeof(txt) / sizeof(txt[0]));
     mdns_running = true;
+}
+
+void net_device_id(char *out, size_t capacity)
+{
+    uint8_t mac[6] = { 0 };
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    snprintf(out, capacity, "%02x-%02x-%02x-%02x-%02x-%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
 void net_start(const settings_t *settings)

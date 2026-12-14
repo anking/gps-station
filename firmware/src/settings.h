@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "base_station.h"
+#include "control.h"
 
 typedef struct {
     char wifi_ssid[33];
@@ -21,17 +22,24 @@ typedef struct {
 
     // Install new firmware without being asked
     bool auto_update;
+
+    // The key the portal signs its commands with, pasted in as its pairing code. It never goes back to the page, the
+    // portal or the log: they only see its fingerprint.
+    control_key_t control_key;
 } settings_t;
 
 void settings_load(settings_t *settings);
 
-// Saves everything except the mode, which is saved on its own whenever it changes.
+// Saves everything except the mode and the portal key, which are each saved on their own whenever they change.
 bool settings_save(const settings_t *settings);
 
 void settings_save_mode(const base_mode_t *mode);
 
+// Saves the portal key, or forgets it when key is not paired.
+bool settings_save_control_key(const control_key_t *key);
+
 // True once the device can join a network and the UI is protected.
 bool settings_complete(const settings_t *settings);
 
-// Forgets everything. The device starts its setup network on the next boot.
+// Forgets everything, the portal key included. The device starts its setup network on the next boot.
 void settings_erase(void);

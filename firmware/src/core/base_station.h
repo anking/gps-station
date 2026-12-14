@@ -12,6 +12,7 @@
 #include "caster.h"
 #include "direct_server.h"
 #include "fixed_position.h"
+#include "gnss_clock.h"
 #include "gnss_stream.h"
 #include "position_check.h"
 
@@ -194,6 +195,9 @@ typedef struct {
     bool have_module_message;
     uint32_t module_far_at_ms;      // When it last said the position seems incorrect
     bool module_says_far;
+
+    // UTC from the module's NAV-PVT, the only time the board has, for checking the portal's commands
+    gnss_clock_t clock;
 
     // A survey starts from a fresh solution: the module's navigation is restarted, once for each survey asked for, and
     // the survey waits until a 3D fix has held steady for settle_hold_ms, or SETTLE_TIMEOUT_MS has passed

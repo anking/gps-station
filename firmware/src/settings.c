@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "mbedtls/platform_util.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -56,6 +57,15 @@ void settings_load(settings_t *settings)
     size_t size = sizeof(mode);
     if (nvs_get_blob(nvs, "mode", &mode, &size) == ESP_OK && size == sizeof(mode)) settings->mode = mode;
 
+    control_key_t key = { 0 };
+    size = sizeof(key.key);
+    if (nvs_get_blob(nvs, "ctl_key", key.key, &size) == ESP_OK && size == sizeof(key.key)
+        && nvs_get_u32(nvs, "ctl_gen", &key.generation) == ESP_OK && key.generation > 0) {
+        key.paired = true;
+        settings->control_key = key;
+    }
+    mbedtls_platform_zeroize(&key, sizeof(key));
+
     nvs_close(nvs);
 }
 
@@ -91,6 +101,28 @@ void settings_save_mode(const base_mode_t *mode)
         ESP_LOGE(TAG, "Could not save the mode, it will not survive a restart");
     }
     nvs_close(nvs);
+}
+
+bool settings_save_control_key(const control_key_t *key)
+{
+    nvs_handle_t nvs;
+    if (nvs_open(NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) return false;
+
+    bool ok;
+    if (key->paired) {
+        ok = nvs_set_blob(nvs, "ctl_key", key->key, sizeof(key->key)) == ESP_OK
+            && nvs_set_u32(nvs, "ctl_gen", key->generation) == ESP_OK;
+    } else {
+        esp_err_t erased_key = nvs_erase_key(nvs, "ctl_key");
+        esp_err_t erased_generation = nvs_erase_key(nvs, "ctl_gen");
+        ok = (erased_key == ESP_OK || erased_key == ESP_ERR_NVS_NOT_FOUND)
+            && (erased_generation == ESP_OK || erased_generation == ESP_ERR_NVS_NOT_FOUND);
+    }
+    ok = ok && nvs_commit(nvs) == ESP_OK;
+
+    nvs_close(nvs);
+    if (!ok) ESP_LOGE(TAG, "Could not save the portal key");
+    return ok;
 }
 
 bool settings_complete(const settings_t *settings)

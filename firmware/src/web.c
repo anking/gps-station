@@ -14,6 +14,8 @@
 #include "esp_timer.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/md.h"
+#include "mbedtls/platform_util.h"
+#include "mqtt_link.h"
 #include "net.h"
 #include "ota.h"
 
@@ -30,6 +32,7 @@ extern const char leaflet_css_end[] asm("_binary_leaflet_css_gz_end");
 #define SESSION_COOKIE "base_session"
 #define SESSION_MAX_AGE_S (30 * 24 * 60 * 60)
 #define FAILED_SIGN_IN_DELAY_MS 1000
+#define PAGE_RESTART_DELAY_MS 500
 
 static const char *TAG = "web";
 
@@ -214,6 +217,21 @@ static esp_err_t post_logout(httpd_req_t *req)
 
 // --- Handlers --------------------------------------------------------------------------------
 
+// Who answers at this address, for the Rider app finding bases on the home network. Open, like the page, and before
+// the board is set up too: it says nothing the network does not already show.
+static esp_err_t get_hello(httpd_req_t *req)
+{
+    char id[18];
+    net_device_id(id, sizeof(id));
+
+    char json[160];
+    snprintf(json, sizeof(json), "{\"kind\":\"base\",\"id\":\"%s\",\"name\":\"GPS base station\",\"version\":\"%s\"}", id,
+             esp_app_get_description()->version);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, json);
+}
+
 // The page holds nothing secret, and shows its sign-in form when the device asks for the password
 static esp_err_t get_index(httpd_req_t *req)
 {
@@ -316,14 +334,22 @@ static esp_err_t get_settings(httpd_req_t *req)
 {
     if (!authorized(req)) return ESP_OK;
 
-    // Passwords are write-only
-    char json[480];
+    // Passwords are write-only, and of the portal key only its generation and fingerprint are shown
+    char portal_key[80] = "null";
+    if (settings.control_key.paired) {
+        char fingerprint[CONTROL_FINGERPRINT_CHARS + 1];
+        control_fingerprint(settings.control_key.key, fingerprint);
+        snprintf(portal_key, sizeof(portal_key), "{\"generation\":%lu,\"fingerprint\":\"%s\"}",
+                 (unsigned long)settings.control_key.generation, fingerprint);
+    }
+
+    char json[560];
     snprintf(json, sizeof(json),
              "{\"wifi_ssid\":\"%s\",\"ntrip_host\":\"%s\",\"ntrip_port\":%u,\"ntrip_mount\":\"%s\",\"has_password\":%s,"
-             "\"mqtt_host\":\"%s\",\"mqtt_port\":%u,\"mqtt_user\":\"%s\",\"auto_update\":%s}",
+             "\"mqtt_host\":\"%s\",\"mqtt_port\":%u,\"mqtt_user\":\"%s\",\"auto_update\":%s,\"portal_key\":%s}",
              settings.wifi_ssid, settings.caster.host, settings.caster.port, settings.caster.mountpoint,
              settings.ui_password[0] ? "true" : "false",
-             settings.mqtt_host, settings.mqtt_port, settings.mqtt_user, settings.auto_update ? "true" : "false");
+             settings.mqtt_host, settings.mqtt_port, settings.mqtt_user, settings.auto_update ? "true" : "false", portal_key);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, json);
 }
@@ -368,16 +394,20 @@ static esp_err_t post_mode(httpd_req_t *req)
     return reply(req, "400 Bad Request", "Unknown mode");
 }
 
-static void restart_soon(void *arg)
+static void restart_task(void *arg)
 {
-    (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(500));
+    vTaskDelay(pdMS_TO_TICKS((uint32_t)(uintptr_t)arg));
     esp_restart();
+}
+
+void web_restart_soon(uint32_t delay_ms)
+{
+    xTaskCreate(restart_task, "restart", 2048, (void *)(uintptr_t)delay_ms, 5, NULL);
 }
 
 static void schedule_restart(void)
 {
-    xTaskCreate(restart_soon, "restart", 2048, NULL, 5, NULL);
+    web_restart_soon(PAGE_RESTART_DELAY_MS);
 }
 
 static esp_err_t post_settings(httpd_req_t *req)
@@ -435,6 +465,54 @@ static esp_err_t post_restart(httpd_req_t *req)
     esp_err_t result = reply(req, "200 OK", "Restarting.");
     schedule_restart();
     return result;
+}
+
+// The portal's pairing code, pasted in. The key it holds is kept, and then only its fingerprint is ever shown.
+static esp_err_t post_portal_key(httpd_req_t *req)
+{
+    if (!authorized(req) || !from_our_page(req)) return ESP_OK;
+
+    char body[200];
+    char code[100];
+    control_key_t key;
+    bool parsed = read_form(req, body, sizeof(body)) && form_value(body, "code", code, sizeof(code))
+                  && control_parse_pairing_code(code, &key);
+    // Both held the key. A plain memset of them could be left out by the compiler.
+    mbedtls_platform_zeroize(body, sizeof(body));
+    mbedtls_platform_zeroize(code, sizeof(code));
+
+    if (!parsed) {
+        return reply(req, "400 Bad Request", "That is not a pairing code. Copy all of it from the portal: it starts with rider-key:v1:");
+    }
+
+    bool saved = settings_save_control_key(&key);
+    if (saved) {
+        settings.control_key = key;
+        mqtt_link_key_changed(&key);
+    }
+    char fingerprint[CONTROL_FINGERPRINT_CHARS + 1];
+    control_fingerprint(key.key, fingerprint);
+    uint32_t generation = key.generation;
+    mbedtls_platform_zeroize(&key, sizeof(key));
+    if (!saved) return reply(req, "500 Internal Server Error", "Could not save the key");
+
+    ESP_LOGI(TAG, "Paired with the portal, key generation %lu, fingerprint %s", (unsigned long)generation, fingerprint);
+    char message[120];
+    snprintf(message, sizeof(message), "Paired, key generation %lu, fingerprint %s", (unsigned long)generation, fingerprint);
+    return reply(req, "200 OK", message);
+}
+
+static esp_err_t post_portal_key_forget(httpd_req_t *req)
+{
+    if (!authorized(req) || !from_our_page(req)) return ESP_OK;
+
+    control_key_t none = { 0 };
+    if (!settings_save_control_key(&none)) return reply(req, "500 Internal Server Error", "Could not forget the key");
+    settings.control_key = none;
+    mqtt_link_key_changed(&none);
+
+    ESP_LOGI(TAG, "Forgot the portal key");
+    return reply(req, "200 OK", "Forgot the key. The portal can no longer restart this base or turn its second band on.");
 }
 
 static esp_err_t post_update_check(httpd_req_t *req)
@@ -506,6 +584,7 @@ void web_start(base_station_t *base_station, SemaphoreHandle_t base_lock, const 
 
     const httpd_uri_t routes[] = {
         { .uri = "/", .method = HTTP_GET, .handler = get_index },
+        { .uri = "/api/hello", .method = HTTP_GET, .handler = get_hello },
         { .uri = "/api/status", .method = HTTP_GET, .handler = get_status },
         { .uri = "/api/sky", .method = HTTP_GET, .handler = get_sky },
         { .uri = "/api/signals", .method = HTTP_GET, .handler = get_signals },
@@ -518,6 +597,8 @@ void web_start(base_station_t *base_station, SemaphoreHandle_t base_lock, const 
         { .uri = "/api/restart", .method = HTTP_POST, .handler = post_restart },
         { .uri = "/api/firmware", .method = HTTP_POST, .handler = post_firmware },
         { .uri = "/api/update/check", .method = HTTP_POST, .handler = post_update_check },
+        { .uri = "/api/portal-key", .method = HTTP_POST, .handler = post_portal_key },
+        { .uri = "/api/portal-key/forget", .method = HTTP_POST, .handler = post_portal_key_forget },
         { .uri = "/api/login", .method = HTTP_POST, .handler = post_login },
         { .uri = "/api/logout", .method = HTTP_POST, .handler = post_logout },
     };
